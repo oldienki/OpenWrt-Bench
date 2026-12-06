@@ -1,0 +1,25 @@
+# Downloaded archives and extracted OpenWrt / Linux artifacts
+/.cache/
+/sdk/
+/rootfs/
+/kernels/
+/src/
+
+# Generated target-specific environment and toolchain files
+/env/
+/cmake/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# JetBrains IDEA
+.idea/
+.idea_modules/
+!*.iml
+!.idea/*.iml
+!.idea/modules.xml
+
+cmake-build-*/
+
+/skills

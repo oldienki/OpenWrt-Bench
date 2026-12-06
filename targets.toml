@@ -1,0 +1,43 @@
+[defaults]
+openwrt_version = "24.10"
+kernel_fragment = "kconfig/openwrt-virtme.fragment"
+
+[targets.flint2]
+openwrt_target = "mediatek/filogic"
+staging_arch = "aarch64_cortex-a53"
+rust_target = "aarch64-unknown-linux-musl"
+cpu_cflags = "-mcpu=cortex-a53"
+linux_arch = "arm64"
+kernel_image = "Image"
+rootfs_regex = 'openwrt-.*-mediatek-filogic-rootfs\.tar\.gz$'
+sdk_regex = 'openwrt-sdk-.*-mediatek-filogic_gcc-.*\.(tar\.zst|tar\.xz)$'
+
+[targets.x86_64]
+openwrt_target = "x86/64"
+staging_arch = "x86_64"
+rust_target = "x86_64-unknown-linux-musl"
+cpu_cflags = "-march=x86-64"
+linux_arch = "x86_64"
+kernel_image = "bzImage"
+rootfs_regex = 'openwrt-.*-x86-64-rootfs\.tar\.gz$'
+sdk_regex = 'openwrt-sdk-.*-x86-64_gcc-.*\.(tar\.zst|tar\.xz)$'
+
+[targets.armsr_armv8]
+openwrt_target = "armsr/armv8"
+staging_arch = "aarch64_generic"
+rust_target = "aarch64-unknown-linux-musl"
+cpu_cflags = "-march=armv8-a"
+linux_arch = "arm64"
+kernel_image = "Image"
+rootfs_regex = 'openwrt-.*-armsr-armv8-rootfs\.tar\.gz$'
+sdk_regex = 'openwrt-sdk-.*-armsr-armv8_gcc-.*\.(tar\.zst|tar\.xz)$'
+
+[targets.mt7621]
+openwrt_target = "ramips/mt7621"
+staging_arch = "mipsel_24kc"
+rust_target = "mipsel-unknown-linux-musl"
+cpu_cflags = "-march=24kc"
+linux_arch = "mips"
+kernel_image = "vmlinux"
+rootfs_regex = 'openwrt-.*-ramips-mt7621-rootfs\.tar\.gz$'
+sdk_regex = 'openwrt-sdk-.*-ramips-mt7621_gcc-.*\.(tar\.zst|tar\.xz)$'

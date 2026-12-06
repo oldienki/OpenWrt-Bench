@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Check and install host system dependencies for openwrt-bench."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+from _bench_lib import (
+    REQUIRED_APT_PACKAGES,
+    REQUIRED_BINARIES,
+    fail,
+    log,
+    run,
+)
+
+
+def check_apt_packages(install_missing: bool) -> None:
+    log("Checking required apt packages...")
+    missing: list[str] = []
+    for pkg in REQUIRED_APT_PACKAGES:
+        res = subprocess.run(
+            ["dpkg-query", "-W", "-f=${Status}", pkg],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0 or "install ok installed" not in res.stdout:
+            missing.append(pkg)
+
+    if not missing:
+        print("All required apt packages are installed.")
+        return
+
+    print(f"Missing apt packages: {', '.join(missing)}")
+    if not install_missing:
+        fail("Missing required apt packages. Re-run without --check-only to install them.")
+
+    run(["sudo", "apt-get", "update"])
+    run(["sudo", "apt-get", "install", "-y", *missing])
+
+
+def check_binaries() -> None:
+    log("Checking Rust toolchain, QEMU, and virtme-ng (vng)...")
+    missing = [b for b in REQUIRED_BINARIES if shutil.which(b) is None]
+    if missing:
+        hints: list[str] = []
+        if "vng" in missing:
+            hints.append("Install virtme-ng via: pipx install virtme-ng (or sudo apt-get install virtme-ng)")
+        if any(b in missing for b in ("rustup", "cargo", "rustc")):
+            hints.append("Install Rust via: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh")
+        hint_str = ("\n  " + "\n  ".join(hints)) if hints else ""
+        fail(f"Missing required tools in PATH: {', '.join(missing)}.{hint_str}")
+    print("All required CLI tools are available in PATH.")
+
+
+def check_kvm() -> None:
+    log("Checking KVM hardware virtualization...")
+    kvm_dev = Path("/dev/kvm")
+    if not kvm_dev.exists():
+        print("Warning: /dev/kvm not found. x86_64 vng runs will fall back to slow TCG emulation.")
+    elif not os.access(kvm_dev, os.R_OK | os.W_OK):
+        print("Warning: Current user lacks R/W access to /dev/kvm (run: sudo usermod -aG kvm $USER).")
+    else:
+        print("KVM acceleration: ready (/dev/kvm R/W)")
+
+
+def configure_starship() -> None:
+    if shutil.which("starship") is None:
+        return
+    cfg_path = Path(os.environ.get("STARSHIP_CONFIG", Path.home() / ".config/starship.toml"))
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    existing = cfg_path.read_text(encoding="utf-8") if cfg_path.exists() else ""
+    if "[env_var.OPENWRT_PROMPT]" not in existing:
+        badge = (
+            '\n[env_var.OPENWRT_PROMPT]\n'
+            'variable = "OPENWRT_PROMPT"\n'
+            'format = "[ $env_value ]($style) "\n'
+            'style = "bg:#646AAD"\n'
+        )
+        with cfg_path.open("a", encoding="utf-8") as f:
+            f.write(badge)
+        print(f"Added [env_var.OPENWRT_PROMPT] badge to {cfg_path}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Verify and install host dependencies (QEMU, KVM, vng, build tools) for openwrt-bench."
+    )
+    parser.add_argument(
+        "--check-only",
+        action="store_true",
+        help="Verify dependencies without running apt-get install",
+    )
+    args = parser.parse_args()
+
+    check_apt_packages(install_missing=not args.check_only)
+    check_binaries()
+    check_kvm()
+    configure_starship()
+
+    print("\nHost environment check completed successfully.")
+
+
+if __name__ == "__main__":
+    main()
+

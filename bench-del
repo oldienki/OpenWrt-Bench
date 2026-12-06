@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Remove an installed OpenWrt target and garbage-collect unreferenced shared artifacts."""
+
+from __future__ import annotations
+
+import argparse
+import re
+from pathlib import Path
+
+from _bench_lib import (
+    CACHE_DIR,
+    CMAKE_DIR,
+    ENV_DIR,
+    KERNEL_BASE_DIR,
+    ROOTFS_BASE_DIR,
+    SDK_BASE_DIR,
+    SRC_BASE_DIR,
+    TARGETS_FILE,
+    fail,
+    load_config,
+    log,
+    parse_env_exports,
+    remove_tree_force,
+)
+
+
+def collect_referenced_paths() -> tuple[set[Path], set[Path], set[Path], set[str]]:
+    sdks: set[Path] = set()
+    rootfses: set[Path] = set()
+    kernel_dirs: set[Path] = set()
+    kernel_vers: set[str] = set()
+
+    if not ENV_DIR.is_dir():
+        return sdks, rootfses, kernel_dirs, kernel_vers
+
+    for env_file in ENV_DIR.glob("*.sh"):
+        exports = parse_env_exports(env_file)
+        if "OPENWRT_SDK" in exports:
+            sdks.add(Path(exports["OPENWRT_SDK"]).resolve())
+        if "OPENWRT_ROOTFS" in exports:
+            rootfses.add(Path(exports["OPENWRT_ROOTFS"]).resolve())
+        if "OPENWRT_KERNEL" in exports:
+            kernel_dirs.add(Path(exports["OPENWRT_KERNEL"]).resolve().parent)
+        if "OPENWRT_KERNEL_VERSION" in exports:
+            kernel_vers.add(exports["OPENWRT_KERNEL_VERSION"])
+
+    return sdks, rootfses, kernel_dirs, kernel_vers
+
+
+def remove_target(target_name: str, cfg: dict, purge_cache: bool, purge_unused_src: bool) -> None:
+    targets = cfg.get("targets", {})
+    spec = targets.get(target_name)
+
+    env_file = ENV_DIR / f"{target_name}.sh"
+    cmake_file = CMAKE_DIR / f"{target_name}.cmake"
+
+    if spec is None and not env_file.exists() and not cmake_file.exists():
+        available = ", ".join(sorted(targets.keys()))
+        fail(f"Unknown or non-existent target '{target_name}'. Configured in {TARGETS_FILE}: {available}")
+
+    log(f"Removing target '{target_name}'...")
+
+    for path in (env_file, cmake_file):
+        if path.exists():
+            print(f"  Removing {path}")
+            remove_tree_force(path)
+
+    # Garbage-collect shared SDK, rootfs, and kernel directories no longer referenced by any env/*.sh
+    ref_sdks, ref_rootfses, ref_kdirs, ref_kvers = collect_referenced_paths()
+
+    if SDK_BASE_DIR.is_dir():
+        for d in SDK_BASE_DIR.iterdir():
+            if d.is_dir() and d.resolve() not in ref_sdks:
+                print(f"  Removing unreferenced SDK {d}")
+                remove_tree_force(d)
+
+    if ROOTFS_BASE_DIR.is_dir():
+        for d in ROOTFS_BASE_DIR.iterdir():
+            if d.is_dir() and d.resolve() not in ref_rootfses:
+                print(f"  Removing unreferenced rootfs {d}")
+                remove_tree_force(d)
+
+    if KERNEL_BASE_DIR.is_dir():
+        for d in KERNEL_BASE_DIR.iterdir():
+            if d.is_dir() and d.resolve() not in ref_kdirs:
+                print(f"  Removing unreferenced kernel {d}")
+                remove_tree_force(d)
+
+    if purge_unused_src and SRC_BASE_DIR.is_dir():
+        for src_dir in SRC_BASE_DIR.glob("linux-*"):
+            ver = src_dir.name.removeprefix("linux-")
+            if ver not in ref_kvers:
+                print(f"  Removing unused kernel source {src_dir}")
+                remove_tree_force(src_dir)
+
+    if purge_cache and CACHE_DIR.is_dir():
+        # Only delete cached archives when no remaining targets reference them
+        if not ref_sdks and not ref_rootfses:
+            for cached in CACHE_DIR.iterdir():
+                print(f"  Removing cached archive {cached}")
+                remove_tree_force(cached)
+        elif spec:
+            remaining_targets = {
+                parse_env_exports(f).get("OPENWRT_TARGET_NAME")
+                for f in ENV_DIR.glob("*.sh")
+            } if ENV_DIR.is_dir() else set()
+            same_subtarget_in_use = any(
+                targets.get(t, {}).get("openwrt_target") == spec.get("openwrt_target")
+                for t in remaining_targets
+            )
+            if not same_subtarget_in_use:
+                for regex_key in ("sdk_regex", "rootfs_regex"):
+                    pat = spec.get(regex_key)
+                    if not pat:
+                        continue
+                    rx = re.compile(pat)
+                    for cached in CACHE_DIR.iterdir():
+                        if rx.search(cached.name.removesuffix(".part")):
+                            print(f"  Removing cached archive {cached}")
+                            remove_tree_force(cached)
+
+    print(f"Target '{target_name}' removed.")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Remove an installed OpenWrt target and clean up unreferenced shared artifacts."
+    )
+    parser.add_argument(
+        "target",
+        help="Target name to remove (e.g., flint2, x86_64)",
+    )
+    parser.add_argument(
+        "--purge-cache",
+        action="store_true",
+        help="Also delete cached archives in .cache/ if no remaining target uses the same subtarget",
+    )
+    parser.add_argument(
+        "--purge-unused-src",
+        action="store_true",
+        help="Also delete extracted Linux kernel source trees in src/ not used by any remaining target",
+    )
+    args = parser.parse_args()
+
+    cfg = load_config()
+    remove_target(args.target, cfg, args.purge_cache, args.purge_unused_src)
+
+
+if __name__ == "__main__":
+    main()
+
