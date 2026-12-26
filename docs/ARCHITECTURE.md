@@ -1,4 +1,4 @@
-<!-- Generated: 2026-12-26 | Base commit: 0fad26a -->
+<!-- Generated: 2026-12-26 | Base commit: 41ca2a6 -->
 
 # Project Architecture: OpenWrt-Bench
 
@@ -13,6 +13,7 @@
 - Managing self-contained virtual/HIL router bench profiles (`bench/config/*.toml`), OpenWrt release disk/kernel/initramfs artifacts (`bench/lib/images.py`), dedicated Ed25519 SSH keys (`.secure_env/ssh/`), and fast pure-Python `newc` `cpio.gz` / uncompressed `initramfs.cpio` overlays (`bench/lib/overlay.py`) (`015891d`, `6ecdcac`, `2151719`).
 - Running isolated multi-NIC OpenWrt QEMU/KVM routers (`x86_64` and `aarch64`) with pinned multi-stage U-Boot `v2024.10` (`CONFIG_VIRTIO_NET=y`) inside Docker Compose without host `sudo`, driven through a concurrent `selectors`-based UART multiplexer (`uart_mux.py`), U-Boot boot controller (`uboot.py`), and unified `BoardDriver` abstraction (`bench/lib/drivers/`) (`77b8894`, `429fce8`, `187a7a3`, `b7e7eff`).
 - Controlling the router bench via a single CLI (`bench/bench-ctl`) with OpenSSH `ControlMaster` + `ProxyCommand` port tunneling (`bench/lib/tunnel.py`), raw-TTY interactive UART console attach (`Ctrl-]` detach), and runtime `wan-gw` internet NAT / link / `tc netem` controls (`bench/lib/wan.py`) (`4837406`, `792e97f`, `bc569dc`, `7c65c56`).
+- Building or supplying custom Linux kernels and stripped `.ko` modules per bench profile (`[kernel]` + `[router].target -> targets.toml`), caching builds in `bench/images/kernels/`, and injecting module trees with flat OpenWrt `kmodloader` symlinks and `/etc/modules.d/99-bench-kmods` autoloading into `initramfs` (`cc7a544`, `9988afd`, `39fa529`, `8907c5f`).
 
 All CLI scripts and bench library modules are written in Python 3 (standard library only, sharing `_bench_lib.py`). Cross-compilation targets are configured via `targets.toml` and `kconfig/*.fragment`; router bench profiles live in `bench/config/*.toml`.
 
@@ -125,6 +126,7 @@ flowchart TD
         BCTL[bench/bench-ctl]
         BCFG[bench/lib/config.py]
         BIMG[bench/lib/images.py]
+        BKRN[bench/lib/kernel.py]
         BOVL[bench/lib/overlay.py]
         BCMP[bench/lib/compose.py]
         BMUX[bench/lib/uart_mux.py]
@@ -135,7 +137,7 @@ flowchart TD
         BDOCK[bench/docker/ router-qemu, wan-gw, test-host]
         BTOML[bench/config/*.toml]
         BDEF[bench/overlays/default/]
-        BIMGS[bench/images/ & .cache/]
+        BIMGS[bench/images/ & .cache/ & kernels/]
         BSSH[.secure_env/ssh/]
     end
 
@@ -181,6 +183,12 @@ flowchart TD
     BCFG --> BDRV
     BIMG --> LIB
     BIMG --> BIMGS
+    BIMG --> BKRN
+    BKRN --> TOML
+    BKRN --> SDK
+    BKRN --> SRC
+    BKRN --> BIMGS
+    BCTL --> BKRN
     BDEF --> BOVL
     BSSH --> BOVL
     BIMGS --> BOVL
@@ -198,10 +206,11 @@ flowchart TD
 - **`bench-init`**: Verifies host APT packages (`dpkg-query` / `sudo apt-get install`), required CLI binaries (`rustup`, `cargo`, `rustc`, `vng`, QEMU, `cmake`, `ninja`, `ccache`), `/dev/kvm` R/W access, and optionally appends `[env_var.OPENWRT_PROMPT]` to Starship config.
 - **`bench-add`**: Resolves OpenWrt release version via `_bench_lib.resolve_openwrt_version()`, installs Rust target via `rustup`, downloads/verifies/extracts SDK and rootfs (honoring `rootfs_target`), detects Linux kernel version, fetches/builds upstream Linux kernel with `defconfig` + kconfig fragment, and generates `cmake/<target>.cmake` and `env/<target>.sh` (using `printf -v` instead of `eval`).
 - **`bench-del`**: Removes `env/<target>.sh` and `cmake/<target>.cmake`, scans remaining `env/*.sh` files to build the live reference set, and deletes unreferenced directories in `sdk/`, `rootfs/`, `kernels/` (plus optional `--purge-cache` tracking `openwrt_target` and `rootfs_target` independently, and `--purge-unused-src`).
-- **`_bench_lib.py`**: Centralizes workspace paths, APT/binary requirements, `DEFAULT_KERNEL_FRAGMENT`, `targets.toml` loading, `resolve_openwrt_version()`, resumable multi-mirror `curl` download with SHA-256 verification (`fetch_and_verify`), atomic `tar` extraction (`extract_archive`), `sha256sums` parsing, and `env/*.sh` export inspection (`parse_env_exports`).
+- **`_bench_lib.py`**: Centralizes workspace paths, APT/binary requirements, `DEFAULT_KERNEL_FRAGMENT`, `targets.toml` loading, `resolve_openwrt_version()`, `prepare_kernel_source()`, resumable multi-mirror `curl` download with SHA-256 verification (`fetch_and_verify`), atomic `tar` extraction (`extract_archive`), `sha256sums` parsing, and `env/*.sh` export inspection (`parse_env_exports`).
 - **`env/<target>.sh`**: Reversible Bash environment script that saves previous values of `PATH` and managed cross-compilation variables via `printf -v`, exports SDK/toolchain/Cargo/CMake/pkg-config/bindgen variables, and defines `openwrt_deactivate`.
-- **`bench/lib/config.py`** (`015891d`, `77b8894`): Loads and validates self-contained TOML profiles in `bench/config/` (`qemu-x86_64.toml` `subnet_index=0`, `qemu-aarch64.toml` `subnet_index=1`, relative symlink `default.toml -> qemu-x86_64.toml`) into frozen dataclasses (`BenchConfig`, `RouterConfig`, `OverlayConfig`, `TopologyConfig`, `TunnelConfig`).
-- **`bench/lib/overlay.py`** (`6ecdcac`, `b7e7eff`): Auto-generates dedicated Ed25519 SSH keypairs inside git-ignored `.secure_env/ssh/` (`ensure_ssh_keypair`), writes SVR4 `newc` `cpio.gz` overlays (`CpioNewcWriter`, `build_overlay_cpio_gz`), and concatenates `base + overlay` atomically in either compressed (`initramfs.cpio.gz`) or 4-byte-aligned uncompressed (`initramfs.cpio`, required by OpenWrt `armsr/armv8` kernels lacking `CONFIG_RD_GZIP`) format (`assemble_initramfs`).
+- **`bench/lib/config.py`** (`015891d`, `77b8894`, `cc7a544`): Loads and validates self-contained TOML profiles in `bench/config/` (`qemu-x86_64.toml` `subnet_index=0`, `qemu-aarch64.toml` `subnet_index=1`, `qemu-x86_64-custom-kernel.toml` `subnet_index=2`, relative symlink `default.toml -> qemu-x86_64.toml`) into frozen dataclasses (`BenchConfig`, `RouterConfig` with optional `target`, `KernelConfig`, `OverlayConfig` with `autoload_kmods`, `TopologyConfig`, `TunnelConfig`).
+- **`bench/lib/kernel.py`** & **`kconfig/openwrt-bench.fragment`** (`cc7a544`, `9988afd`, `8907c5f`): Detects OpenWrt rootfs kernel versions from `base-rootfs.cpio.gz`, resolves OpenWrt SDK cross-compilers offline-first from `targets.toml`/`env/`/`sdk/`, builds and caches custom Linux kernels and `INSTALL_MOD_STRIP=1` modules in `bench/images/kernels/<kver>-<arch>-<sha8>/` (reusing shared `src/linux-<kver>` and `ccache`), and supports `source = "release" | "build" | "path"`.
+- **`bench/lib/overlay.py`** (`6ecdcac`, `b7e7eff`, `39fa529`): Auto-generates dedicated Ed25519 SSH keypairs inside git-ignored `.secure_env/ssh/` (`ensure_ssh_keypair`), writes SVR4 `newc` `cpio.gz` overlays (`CpioNewcWriter`, `build_overlay_cpio_gz`) including kernel module trees (excluding host `build`/`source` symlinks, adding flat `lib/modules/<ver>/<mod>.ko` symlinks for OpenWrt `kmodloader`, placing `extra_kmods`, and generating `/etc/modules.d/99-bench-kmods`), and concatenates `base + overlay` atomically (`assemble_initramfs`).
 - **`bench/overlays/default/`** (`6ecdcac`, `77b8894`): POSIX `sh` OpenWrt overlay scripts (`etc/uci-defaults/99-bench` configuring `network.ctrl` on `eth2` and `firewall.ctrl` when `CONTROL_LAN=1`; `etc/init.d/bench-agent` enabled via `etc/rc.d/S99bench-agent` writing `bench-agent: ready` to `/dev/console` and `<5>/dev/kmsg`).
 - **`bench/lib/images.py`** (`2151719`, `77b8894`, `b7e7eff`): Fetches OpenWrt release `combined-efi` disk images (`squashfs` default or `ext4`), `kernel.bin`, and initramfs artifacts into isolated `bench/images/.cache/`, unpacks gzipped disk images via `zlib.decompressobj` (cleanly ignoring trailing OpenWrt `fwtool` metadata), and converts `x86/64` `rootfs.tar.gz` into `base-rootfs.cpio.gz` with OpenWrt's standard `switch_root` `/init`.
 - **`bench/lib/compose.py`** (`77b8894`, `b7e7eff`): Computes non-overlapping Docker IPAM subnets (`172.<30+subnet_index>.{10,20,99}.0/24`) and derived `tftp_server_ip`, and writes readable YAML `docker-compose.yml` using a pure-Python stdlib serializer (`dump_yaml`).
@@ -211,7 +220,7 @@ flowchart TD
 - **`bench/lib/drivers/`** (`b7e7eff`): Unified `BoardDriver` ABC (`base.py`), `QemuDockerDriver` (`qemu_docker.py`, host-user-owned CoW `qcow2` snapshot via `--user uid:gid`, `docker compose`, `uart_mux`, QMP `system_reset`), and `PhysicalBoardDriver` skeleton (`physical.py`).
 - **`bench/lib/tunnel.py`** (`4837406`, `7c65c56`): `TunnelProvider` ABC and `SshTunnelProvider` managing OpenSSH `ControlMaster` (`sock/ssh.sock` with `/tmp/owrt-ssh-<sha8>.sock` fallback when path exceeds 95 chars), `ProxyCommand` via `tftp-ctrl` `socat`, loopback-only `-L 127.0.0.1:...` and `-R` port forwards, and multiplexed `exec_ssh()`.
 - **`bench/lib/wan.py`** (`792e97f`): `WanController` executing runtime `wan-gw` operations via `/run/wan-gw.env` and dedicated `BENCH_INTERNET`/`BENCH_NAT` iptables chains (`set_internet`, `set_link`, `set_netem`, `clear_netem`).
-- **`bench/bench-ctl`** (`bc569dc`): Executable CLI controller (`-c/--config <name|path>`) exposing `up`, `down`, `status`, `reboot`, `console`, `ssh`, `exec`, `tunnels`, and `wan` (`internet`, `link`, `netem`).
+- **`bench/bench-ctl`** (`bc569dc`, `39fa529`): Executable CLI controller (`-c/--config <name|path>`) exposing `up [--force-kernel]`, `down`, `status`, `reboot [--force-kernel]`, `console`, `ssh`, `exec`, `tunnels`, `wan` (`internet`, `link`, `netem`), and `kernel [build [--force]|info]`.
 
 ---
 
@@ -355,11 +364,12 @@ sequenceDiagram
 | Zero-race UART capture & concurrent console multiplexing (`wait=on`, `uart.log` + `mux.sock`, raw-TTY `termios` restore) | Test | `test_bench_uart_mux.py`, `tests/integration/test_qemu_uboot_boot.py` | Enforced |
 | Loopback-only local SSH port forwarding (`127.0.0.1:<port>`) and clean ControlMaster/Docker teardown | Test | `test_bench_tunnel.py`, `tests/integration/test_bench_e2e.py` | Enforced |
 | Full bench network & security invariants (LAN DHCP/L2, LAN->WAN NAT, WAN firewall isolation, `wan netem`, `wan internet off/on`) | Test | `test_bench_wan.py`, `tests/integration/test_bench_e2e.py` | Enforced |
+| Isolated bench kernel cache (`bench/images/kernels/`), atomic promotion, and no leaked host `build`/`source` symlinks in `initramfs` | Test | `test_bench_kernel.py`, `test_bench_overlay.py`, `tests/integration/test_bench_custom_kernel.py` | Enforced |
 
 ---
 
 ## 7. Architectural Debt & Bottlenecks
 
-- **Partial unit test coverage for legacy CLI**: `tests/unit/` now has 38 offline tests covering `rootfs_target`, `env/<target>.sh`, `bench/bench-ctl`, and all implemented `bench/lib/*` modules, while `_bench_lib.py` (`fetch_and_verify`, `extract_archive`) and `bench-init` still lack dedicated unit tests.
+- **Partial unit test coverage for legacy CLI**: `tests/unit/` now has 43 offline tests covering `rootfs_target`, `env/<target>.sh`, `bench/bench-ctl`, and all implemented `bench/lib/*` modules, while `_bench_lib.py` (`fetch_and_verify`, `extract_archive`) and `bench-init` still lack dedicated unit tests.
 - **No concurrency locking on shared directories**: Concurrent `bench-add` or `bench-del` invocations can collide on `.cache/*.part` and `.<dir>.tmp` paths (`_bench_lib.py:201,395`). Remediation: add `fcntl.flock` lockfile under `.cache/` or per-artifact lock.
-- **Post-MVP bench features pending**: The full virtual bench MVP (`bench/bench-ctl`, QEMU/U-Boot/Docker runtime, SSH tunnels, WAN runtime controls, and live E2E tests) is implemented and verified (`4837406`, `792e97f`, `bc569dc`, `7c65c56`); custom kernel/module overrides (`[kernel]`), OpenWrt ImageBuilder integration, Rust `bench-agent`, and `PhysicalBoardDriver` remain planned in [SKETCH.md](SKETCH.md).
+- **Post-MVP bench features pending**: The full virtual bench MVP including custom kernel building and `.ko` module injection is implemented and live-verified (`4837406`..`8907c5f`); OpenWrt ImageBuilder integration, Rust `bench-agent`, and `PhysicalBoardDriver` remain planned in [SKETCH.md](SKETCH.md).

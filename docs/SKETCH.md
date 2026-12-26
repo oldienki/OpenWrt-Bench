@@ -233,6 +233,7 @@ Core commands:
 - `exec <node> <cmd...>` — execute a command on a test host (`lan1`, `wan1`, `wan-gw`, `tftp-ctrl`) or on the router (`router`).
 - `tunnels [up|down|status]` — manage port forwards.
 - `wan internet <on|off>` | `wan link <up|down>` | `wan netem <clear|args...>` — control outbound internet NAT, WAN link state, and `tc netem` parameters on `wan-gw`.
+- `kernel [build [--force]|info]` — inspect or build the configured bench kernel and modules.
 
 ---
 
@@ -244,9 +245,9 @@ Core commands:
    - `bench/docker/{router-qemu,wan-gw,test-host}`, multi-stage U-Boot `v2024.10`, `bench/lib/{compose,uart_mux,uboot}.py`, `bench/lib/drivers/{base,qemu_docker,physical}.py`, and live Tier 3 boot verification for `x86_64` KVM and `aarch64`.
 3. **CLI Controller, SSH Tunnels & E2E Tests** *(implemented: `4837406`, `792e97f`, `bc569dc`, `7c65c56`)*:
    - `bench/bench-ctl`, `bench/lib/tunnel.py`, `bench/lib/wan.py`, raw-TTY UART console attach, and live Tier 3 E2E integration tests (`lan1 -> router -> wan1`, OpenWrt firewall isolation, outbound internet via `wan-gw`, `wan netem`, SSH, and `127.0.0.1` port tunnels).
-4. **Custom Kernel & Module Injection (`bench_custom_kernel`)** *(next)*:
-   - Optional `[kernel]` profile overrides (`source = "release" | "build" | "path"`), reusable `kconfig` fragments and inline overrides, and automatic `.ko` module tree injection into `initramfs`.
-5. **Future Phases (Post-MVP)**:
+4. **Custom Kernel & Module Injection (`bench_custom_kernel`)** *(implemented: `cc7a544`, `9988afd`, `39fa529`, `8907c5f`)*:
+   - `[router].target -> targets.toml` SDK toolchain integration, `[kernel]` profile overrides (`source = "release" | "build" | "path"`, `kconfig_fragments`, `kconfig_options`, `localversion`), `kconfig/openwrt-bench.fragment`, `bench/lib/kernel.py`, `kmodloader`+`modprobe` `.ko` module injection + `autoload_kmods`, `bench-ctl kernel build|info`, and live Tier 3 E2E verification (`qemu-x86_64-custom-kernel`).
+5. **Future Phases (Post-MVP)** *(next)*:
    - OpenWrt ImageBuilder integration.
    - Rust `bench-agent` (`bench/tools/`) for multiplexed telemetry and tunneling (SSH + UART).
    - `drivers/physical.py` implementation for real physical routers.
