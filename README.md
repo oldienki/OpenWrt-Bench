@@ -72,7 +72,7 @@ Checks and prepares the host machine:
 - **APT packages**: Checks `REQUIRED_APT_PACKAGES` in `_bench_lib.py` via `dpkg-query` (build tools, `clang`/`libclang-dev`, `cmake`, `ninja-build`, `ccache`, kernel build headers, `qemu-user-static`, `qemu-system-arm`, `qemu-system-x86`, `qemu-kvm`, etc.) and installs missing ones with `sudo apt-get` unless `--check-only` is passed.
 - **CLI binaries**: Verifies `rustup`, `cargo`, `rustc`, `vng`, `qemu-aarch64-static`, `qemu-system-aarch64`, `qemu-system-x86_64`, `cmake`, `ninja`, and `ccache` are in `PATH`.
 - **KVM check**: Verifies `/dev/kvm` existence and R/W permissions for accelerated `x86_64` VM runs.
-- **Starship prompt (optional)**: If `starship` is installed, appends an `[env_var.OPENWRT_TARGET_NAME]` badge to `~/.config/starship.toml` (or `$STARSHIP_CONFIG`) if not already present.
+- **Starship prompt (optional)**: If `starship` is installed, appends an `[env_var.OPENWRT_PROMPT]` badge to `~/.config/starship.toml` (or `$STARSHIP_CONFIG`) if not already present.
 
 ### `bench-add`
 
