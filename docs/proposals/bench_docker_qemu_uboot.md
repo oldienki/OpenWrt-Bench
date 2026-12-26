@@ -50,10 +50,12 @@ We extend `TopologyConfig` with `subnet_index`, add three Docker images under `b
 
 Create and update the following files:
 
-- `bench/lib/config.py` and `bench/config/{qemu-x86_64.toml,qemu-aarch64.toml}`:
+- `bench/lib/config.py`, `bench/config/{qemu-x86_64.toml,qemu-aarch64.toml}`, `bench/lib/images.py`, and `bench/overlays/default/`:
   - Add `subnet_index: int = 0` (`0..20`) to `TopologyConfig`. Set `subnet_index = 0` in `qemu-x86_64.toml` and `subnet_index = 1` in `qemu-aarch64.toml` so both profiles run concurrently without Docker subnet collisions.
+  - Switch `ARCH_SPECS["x86_64"].disk_regex_by_fstype` in `bench/lib/images.py` to `generic-{fstype}-combined-efi\.img\.gz$` so U-Boot `qemu-x86_64` boots base disk images uniformly via UEFI (`bootflow`/`bootefi`), matching `aarch64`.
+  - Add symlink `bench/overlays/default/etc/rc.d/S99bench-agent -> ../init.d/bench-agent` so `procd` executes `bench-agent` on boot, and update `bench/overlays/default/etc/init.d/bench-agent` to write `bench-agent: ready` to `/dev/console` (and `<5>` to `/dev/kmsg`) for reliable UART detection.
 - `bench/docker/`:
-  - `router-qemu/Dockerfile` and `router-qemu/entrypoint.sh` — multi-stage image compiling upstream U-Boot `v2024.10` (`qemu-x86_64` -> `/opt/u-boot/x86_64/u-boot.rom` and `qemu_arm64` -> `/opt/u-boot/aarch64/u-boot.bin`) with `CONFIG_VIRTIO_NET=y`, `CONFIG_VIRTIO_PCI=y`, `CONFIG_VIRTIO_BLK=y`, `CONFIG_CMD_TFTPBOOT=y`, and `CONFIG_BOOTDELAY=3`. Runtime stage installs QEMU (`qemu-system-x86`, `qemu-system-arm`, `qemu-utils`) and bridges container NICs to `tap` devices in strict `LAN -> WAN -> CTRL` order.
+  - `router-qemu/Dockerfile` and `router-qemu/entrypoint.sh` — multi-stage image compiling upstream U-Boot `v2024.10` (`qemu-x86_64` -> `/opt/u-boot/x86_64/u-boot.rom` and `qemu_arm64` -> `/opt/u-boot/aarch64/u-boot.bin`) with `CONFIG_VIRTIO_NET=y`, `CONFIG_VIRTIO_PCI=y`, `CONFIG_VIRTIO_BLK=y`, `CONFIG_CMD_TFTPBOOT=y`, and `CONFIG_BOOTDELAY=5`. Runtime stage installs QEMU (`qemu-system-x86`, `qemu-system-arm`, `qemu-utils`) and bridges container NICs to `tap` devices in strict `LAN -> WAN -> CTRL` order.
   - `wan-gw/Dockerfile` and `wan-gw/entrypoint.sh` — Alpine ISP gateway providing WAN DHCP/DNS (`dnsmasq`), optional outbound NAT (`iptables` MASQUERADE when `WAN_INTERNET=1`), and optional `tc netem`.
   - `test-host/Dockerfile` and `test-host/entrypoint.sh` — Alpine image serving three roles via `HOST_MODE`: `dhcp` (`lan-host-*`, `wan-host-*`), `static`, and `tftp-ctrl` (`dnsmasq` TFTP server + SSH `ProxyCommand` hop via `socat`).
 - `bench/lib/compose.py`:
@@ -94,8 +96,9 @@ flowchart TD
 - `TopologyConfig` (`bench/lib/config.py`):
   - Add `subnet_index: int = 0` validated in range `0..20`.
 - `ComposeLayout` (`bench/lib/compose.py`):
-  - Frozen dataclass holding computed Docker IPAM prefixes (`wan_prefix`, `lan_prefix`, `ctrl_prefix`), TFTP server IP, router management IP, and container names (`project_name = f"openwrt-bench-{cfg.name}"`).
-  - Docker IPAM subnets use `172.<30 + subnet_index>.10.0/24` (WAN), `172.<30 + subnet_index>.20.0/24` (LAN), and `172.<30 + subnet_index>.99.0/24` (CTRL). These Docker IPAM addresses serve solely for deterministic interface discovery inside `entrypoint.sh`. After discovery, `router-qemu` flushes container IPs and bridges L2 frames directly to QEMU, while logical bench addressing uses `192.168.1.0/24` (LAN), `10.20.0.0/24` (WAN), and `router.ctrl_ip` / `10.99.0.1` (CTRL).
+  - Frozen dataclass holding computed Docker IPAM prefixes (`wan_prefix`, `lan_prefix`, `ctrl_prefix`), derived `tftp_server_ip`, `router_mgmt_ip`, and container names (`project_name = f"openwrt-bench-{cfg.name}"`, `tftp_container_name`).
+  - Docker IPAM subnets use `172.<30 + subnet_index>.10.0/24` (WAN), `172.<30 + subnet_index>.20.0/24` (LAN), and `172.<30 + subnet_index>.99.0/24` (CTRL). These Docker IPAM addresses serve solely for deterministic interface discovery inside `entrypoint.sh`. After discovery, `router-qemu` flushes container IPs and bridges L2 frames directly to QEMU, while logical bench addressing uses `192.168.1.0/24` (LAN), `10.20.0.0/24` (WAN), and `router.ctrl_ip`/`router.ctrl_netmask` (CTRL).
+  - When `control_lan = true`, `tftp_server_ip` is derived from `ipaddress.IPv4Interface(f"{ctrl_ip}/{ctrl_netmask}")` as the first usable host address different from `ctrl_ip` (for default `10.99.0.2/24`, this yields `10.99.0.1`). When `control_lan = false`, `router_mgmt_ip` is `192.168.1.1` and `tftp_server_ip` is `192.168.1.2`.
 - `BoardDriver` (`bench/lib/drivers/base.py`):
   - Abstract methods: `prepare()`, `start()`, `stop()`, `reset()`, `is_running() -> bool`, `uart_backend_path() -> Path`, `ssh_proxy_command() -> list[str] | None`, `router_mgmt_ip() -> str`, `tftp_server_ip() -> str`.
 - `UartMuxClient` (`bench/lib/uart_mux.py`):
@@ -106,16 +109,16 @@ flowchart TD
 ### Concurrency and State Changes
 
 - `UartMuxServer` runs in a single-threaded `selectors.DefaultSelector` event loop (no thread races or lock inversions). It broadcasts every byte received from the backend socket to `logs/uart.log` and all connected client sockets, drops slow/broken clients cleanly on `BrokenPipeError`/`BlockingIOError`, and forwards bytes written by any client to the backend.
-- `router-qemu/entrypoint.sh` sets `umask 000` before `exec qemu-system-*` so bind-mounted `sock/uart.sock` and `sock/qmp.sock` remain accessible to the unprivileged host user without `sudo`.
-- Each bench profile stores mutable runtime state under `bench/run/<cfg.name>/` (`docker-compose.yml`, `disk.qcow2`, `tftp/`, `sock/`, `logs/`, `uart_mux.pid`). Multiple profiles with distinct names and `subnet_index` values do not share runtime files or Docker networks.
-- `QemuDockerDriver.prepare()` creates `bench/run/<name>/disk.qcow2` as a copy-on-write snapshot backed by read-only `bench/images/<ver>-<arch>/disk-<fstype>.img` via `qemu-img create -f qcow2 -F raw -b /images/base.img /run/bench/disk.qcow2` (executed inside the `router-qemu` image so host `qemu-utils` is not required).
+- `router-qemu/entrypoint.sh` sets `umask 000` before `exec qemu-system-*` and passes `-serial unix:/run/bench/sock/uart.sock,server=on,wait=on` so QEMU pauses at instruction 0 until `UartMuxServer` connects (eliminating the container-startup vs `BOOTDELAY` race) and host sockets remain accessible without `sudo`.
+- Each bench profile stores mutable runtime state under `bench/run/<cfg.name>/` (`docker-compose.yml`, `disk.qcow2`, `tftp/`, `sock/`, `logs/`, `uart_mux.pid`). Bind mounts inside `router-qemu` remain strictly disjoint: `run_dir/sock:/run/bench/sock`, `artifacts.disk_image:/images/base.img:ro`, and `run_dir/disk.qcow2:/images/disk.qcow2`.
+- `QemuDockerDriver.prepare()` creates `bench/run/<name>/disk.qcow2` as a copy-on-write snapshot backed by `/images/base.img` via `docker run --rm --user <uid>:<gid> --entrypoint qemu-img ... create -f qcow2 -F raw -b /images/base.img /images/disk.qcow2` so `disk.qcow2` is owned by the host user and requires no host `qemu-utils`.
 
 ### Integration Changes
 
 - **Docker Engine & Docker Compose v5:** `QemuDockerDriver` invokes `docker build` (on demand or when image missing) and `docker compose -p <project> -f <compose_file> up -d` / `down -v --remove-orphans`.
 - **QEMU QMP Protocol:** `QemuDockerDriver.reset()` connects to `sock/qmp.sock`, performs the QMP greeting + `{"execute": "qmp_capabilities"}` handshake, and sends `{"execute": "system_reset"}`.
 - **U-Boot TFTP Boot Commands (`bench/lib/uboot.py`):**
-  - Control-LAN enabled (`control_lan = true`): `setenv ethact virtio#2`, `setenv ipaddr <ctrl_ip>`, `setenv netmask <ctrl_netmask>`, `setenv serverip 10.99.0.1`.
+  - Control-LAN enabled (`control_lan = true`): `setenv ethact virtio#2`, `setenv ipaddr <ctrl_ip>`, `setenv netmask <ctrl_netmask>`, `setenv serverip <layout.tftp_server_ip>`.
   - Control-LAN disabled (`control_lan = false`): `setenv ethact virtio#0`, `setenv ipaddr 192.168.1.1`, `setenv netmask 255.255.255.0`, `setenv serverip 192.168.1.2`.
   - `aarch64` (`boot_mode = "tftp"`): `tftpboot 0x40200000 kernel.bin`, `tftpboot 0x44000000 initramfs.cpio.gz`, `setenv bootargs "console=ttyAMA0,115200"`, `booti 0x40200000 0x44000000:${filesize} ${fdtcontroladdr}`.
   - `x86_64` (`boot_mode = "tftp"`): `tftpboot 0x01000000 kernel.bin`, `tftpboot 0x04000000 initramfs.cpio.gz`, `setenv bootargs "console=ttyS0,115200"`, `zboot 0x01000000 - 0x04000000 ${filesize}`.
@@ -150,17 +153,17 @@ Execute this proposal using [agentic/WORKFLOW.md](agentic/WORKFLOW.md) under the
 - **High-Risk Categories triggered:** `high:infrastructure,concurrency,public-interface` (Docker network/NAT infrastructure, multi-client `uart_mux` concurrency, `TopologyConfig` schema update, and `BoardDriver` public interface).
 - **Plan Verification Tier:** `dependency` (minimum gate for every task).
 
-### Phase 1: `subnet_index` Config Extension & Readable YAML Compose Generator
+### Phase 1: `subnet_index`, `combined-efi`, `S99bench-agent`, & Readable YAML Compose Generator
 
-- **Goal:** Add `subnet_index` to `TopologyConfig`, update both profiles in `bench/config/`, and implement `bench/lib/compose.py` with a pure-Python readable YAML serializer.
-- **Files to touch:** `bench/lib/config.py`, `bench/config/qemu-x86_64.toml`, `bench/config/qemu-aarch64.toml`, `bench/lib/compose.py`, `tests/unit/test_bench_config.py`, `tests/unit/test_bench_compose.py`.
+- **Goal:** Add `subnet_index` to `TopologyConfig`, switch `x86_64` disk images to `combined-efi`, enable `bench-agent` in `etc/rc.d/`, and implement `bench/lib/compose.py` with a pure-Python readable YAML serializer.
+- **Files to touch:** `bench/lib/config.py`, `bench/config/qemu-x86_64.toml`, `bench/config/qemu-aarch64.toml`, `bench/lib/images.py`, `bench/overlays/default/etc/init.d/bench-agent`, `bench/overlays/default/etc/rc.d/S99bench-agent`, `bench/lib/compose.py`, `tests/unit/test_bench_config.py`, `tests/unit/test_bench_images.py`, `tests/unit/test_bench_overlay.py`, `tests/unit/test_bench_compose.py`.
 - **Approach:**
   1. Add `subnet_index: int = 0` (`0..20`) to `TopologyConfig` and validate it in `load_bench_config()`. Set `subnet_index = 0` in `qemu-x86_64.toml` and `subnet_index = 1` in `qemu-aarch64.toml`.
-  2. Implement `dump_yaml(data: Any) -> str` in `bench/lib/compose.py` supporting nested `dict`, `list`, quoted scalars (handling YAML special chars like `:`, `#`, `true`, `false`, empty strings), `bool`, and `int`.
-  3. Implement `compute_layout(cfg: BenchConfig) -> ComposeLayout` and `build_compose_spec(cfg, run_dir, artifacts) -> dict[str, Any]`:
-     - Networks: `net-uplink` (bridge, external internet), `net-wan` (`internal: true`, `172.<30+idx>.10.0/24`), `net-lan` (`internal: true`, `172.<30+idx>.20.0/24`), and optional `net-ctrl` (`internal: true`, `172.<30+idx>.99.0/24` when `control_lan = true`).
-     - Services: `router` (`openwrt-bench/router-qemu`, `cap_add: [NET_ADMIN]`, `devices: [/dev/net/tun]` + `/dev/kvm` when `arch == "x86_64"` and `kvm != "off"`, bind mounts for `run_dir/sock`, `run_dir/disk.qcow2`, read-only `artifacts.disk_image`), `wan-gw` (`openwrt-bench/wan-gw`, `cap_add: [NET_ADMIN]`), `tftp-ctrl` (`openwrt-bench/test-host` in `tftp-ctrl` mode attached to `net-ctrl` if `control_lan` else `net-lan`, bind-mounting `run_dir/tftp:/tftp:ro`), plus `lan-<name>` and `wan-<name>` services for each host in `lan_hosts`/`wan_hosts`.
-  4. Write `docker-compose.yml` atomically via `.tmp` + `Path.replace()`.
+  2. Update `ARCH_SPECS["x86_64"].disk_regex_by_fstype` in `bench/lib/images.py` to `generic-{fstype}-combined-efi\.img\.gz$` and update `tests/unit/test_bench_images.py`.
+  3. Add relative symlink `bench/overlays/default/etc/rc.d/S99bench-agent -> ../init.d/bench-agent`, update `bench-agent` to write `bench-agent: ready` to `/dev/console` and `<5>` to `/dev/kmsg`, and verify `etc/rc.d/S99bench-agent` in `tests/unit/test_bench_overlay.py`.
+  4. Implement `dump_yaml(data: Any) -> str` in `bench/lib/compose.py` supporting nested `dict`, `list`, quoted scalars (handling YAML special chars like `:`, `#`, `true`, `false`, empty strings), `bool`, and `int`.
+  5. Implement `compute_layout(cfg: BenchConfig) -> ComposeLayout` (deriving `tftp_server_ip` from `ctrl_ip`/`ctrl_netmask` when `control_lan = true`) and `build_compose_spec(cfg, run_dir, artifacts) -> dict[str, Any]` with strictly disjoint mounts (`run_dir/sock:/run/bench/sock`, `artifacts.disk_image:/images/base.img:ro`, `run_dir/disk.qcow2:/images/disk.qcow2`).
+  6. Write `docker-compose.yml` atomically via `.tmp` + `Path.replace()`.
 - **Tips and hints:**
   - Quote strings starting with digits, IP addresses, or `:` (like volume mounts `"./tftp:/tftp:ro"`) cleanly in `dump_yaml()` so Docker Compose never misparses strings as floats/booleans.
   - Assign deterministic static container IPv4 addresses on each Docker network (`router`: `.250`, `wan-gw`: `.254`, `tftp-ctrl`: `.253`) so `entrypoint.sh` prefix matching always succeeds.
@@ -171,9 +174,9 @@ Execute this proposal using [agentic/WORKFLOW.md](agentic/WORKFLOW.md) under the
 - **Goal:** Create the three Docker images and POSIX/Bash entrypoints, including pinned multi-stage U-Boot `v2024.10` compilation with `CONFIG_VIRTIO_NET=y` for `x86_64` and `aarch64`.
 - **Files to touch:** `bench/docker/router-qemu/Dockerfile`, `bench/docker/router-qemu/entrypoint.sh`, `bench/docker/wan-gw/Dockerfile`, `bench/docker/wan-gw/entrypoint.sh`, `bench/docker/test-host/Dockerfile`, `bench/docker/test-host/entrypoint.sh`.
 - **Approach:**
-  1. In `router-qemu/Dockerfile` builder stage: download `https://github.com/u-boot/u-boot/archive/refs/tags/v2024.10.tar.gz`, verify SHA-256, configure `qemu-x86_64_defconfig` with `scripts/config --enable VIRTIO --enable VIRTIO_PCI --enable VIRTIO_NET --enable VIRTIO_BLK --enable CMD_TFTPBOOT --enable CMD_ZBOOT --set-val BOOTDELAY 3`, run `make olddefconfig && make -j$(nproc) u-boot.rom`; then configure `qemu_arm64_defconfig` with `CROSS_COMPILE=aarch64-linux-gnu-`, enable the same VirtIO/TFTP/BOOTI options, and build `u-boot.bin`.
+  1. In `router-qemu/Dockerfile` builder stage: install `build-essential`, `gcc-multilib`, `gcc-aarch64-linux-gnu`, `bison`, `flex`, `bc`, `device-tree-compiler`, `swig`, `libssl-dev`, `libgnutls28-dev`, `uuid-dev`, `python3`, `python3-dev`, `python3-setuptools`, `python3-pyelftools`, `curl`, `ca-certificates`. Download `https://github.com/u-boot/u-boot/archive/refs/tags/v2024.10.tar.gz`, verify SHA-256, configure `qemu-x86_64_defconfig` with `scripts/config --enable VIRTIO --enable VIRTIO_PCI --enable VIRTIO_NET --enable VIRTIO_BLK --enable CMD_TFTPBOOT --enable CMD_ZBOOT --set-val BOOTDELAY 5`, run `make olddefconfig && make -j$(nproc) u-boot.rom`; then configure `qemu_arm64_defconfig` with `CROSS_COMPILE=aarch64-linux-gnu-`, enable the same VirtIO/TFTP/BOOTI options (`BOOTDELAY 5`), and build `u-boot.bin`.
   2. Copy `/opt/u-boot/x86_64/u-boot.rom` and `/opt/u-boot/aarch64/u-boot.bin` into the Ubuntu 24.04 runtime stage alongside `qemu-system-x86`, `qemu-system-arm`, `qemu-utils`, `iproute2`, `socat`.
-  3. Write `router-qemu/entrypoint.sh`: match `ethX` by `LAN_MATCH_PREFIX`, `WAN_MATCH_PREFIX`, optional `CTRL_MATCH_PREFIX`; flush IP, create `tap-*` + `br-*` bridges preserving MACs, set `umask 000`, and `exec qemu-system-{x86_64,aarch64}` with `-serial unix:/run/bench/uart.sock,server=on,wait=off`, `-qmp unix:/run/bench/qmp.sock,server=on,wait=off`, `-drive file=/run/bench/disk.qcow2,if=virtio,format=qcow2`, and `virtio-net-pci` NICs in strict `LAN -> WAN -> CTRL` order.
+  3. Write `router-qemu/entrypoint.sh`: match `ethX` by `LAN_MATCH_PREFIX`, `WAN_MATCH_PREFIX`, optional `CTRL_MATCH_PREFIX`; flush IP, create `tap-*` + `br-*` bridges preserving MACs, set `umask 000`, and `exec qemu-system-{x86_64,aarch64}` with `-serial unix:/run/bench/sock/uart.sock,server=on,wait=on`, `-qmp unix:/run/bench/sock/qmp.sock,server=on,wait=off`, `-drive file=/images/disk.qcow2,if=virtio,format=qcow2`, and `virtio-net-pci` NICs in strict `LAN -> WAN -> CTRL` order.
   4. Write `wan-gw/{Dockerfile,entrypoint.sh}` (Alpine, NAT MASQUERADE when `WAN_INTERNET=1`, `dnsmasq` WAN DHCP/DNS on `10.20.0.1/24`, optional `tc netem`).
   5. Write `test-host/{Dockerfile,entrypoint.sh}` (Alpine, modes `tftp-ctrl`, `dhcp`, `static`).
 - **Tips and hints:**
@@ -216,7 +219,7 @@ Execute this proposal using [agentic/WORKFLOW.md](agentic/WORKFLOW.md) under the
   3. Add offline Triad unit tests in `tests/unit/test_bench_drivers.py` (mocking `subprocess` and testing QMP `system_reset` against a fake Unix socket).
   4. Add Tier 3 integration test `tests/integration/test_qemu_uboot_boot.py` (gated by `BENCH_INTEGRATION=1` env var so default offline `unittest` runs stay < 1s) verifying live `x86_64` and `aarch64` U-Boot TFTP boot with overlay (`bench-agent: ready`), `disk` boot preserving base disk SHA-256, and clean teardown.
 - **Tips and hints:**
-  - Verify `qemu-img create` backing path matches the path **inside** the `router-qemu` container (mount `artifacts.disk_image` at `/images/base.img:ro` and run `qemu-img create -f qcow2 -F raw -b /images/base.img /run/bench/disk.qcow2` inside `router-qemu`). That way relative/host paths never break inside QEMU!
+  - Verify `qemu-img create` runs with `--user <uid>:<gid>` and backing path `/images/base.img` (mounted `:ro` inside `router-qemu`) writing `/images/disk.qcow2` so the file stays owned by the host user and resolves inside QEMU!
   - Always clean up containers and `uart_mux` in `try ... finally` blocks inside integration tests.
 - **References:** [docs/TESTING_NOTES.md](docs/TESTING_NOTES.md) (Tier 3), [docs/SKETCH.md](docs/SKETCH.md) (Sections 3 and 5).
 
@@ -298,3 +301,15 @@ Aligned with [docs/TESTING_NOTES.md](docs/TESTING_NOTES.md) (Tiers 1–3):
 ## 9. Open Questions
 
 - `non-blocking`: Exact SHA-256 of `u-boot-v2024.10.tar.gz` (from GitHub) and any minor `qemu-x86_64_defconfig` kconfig tweaks required for serial console + `zboot` will be verified empirically when building `bench/docker/router-qemu/Dockerfile` during implementation Phase 2.
+
+## Validation Record
+
+- **Validated:** 2026-12-26 (per [VALIDATE.md](agentic/VALIDATE.md))
+- **Findings:** 3 critical, 4 warnings — all 7 resolved in place:
+  - `critical` (#1): Added `bench/overlays/default/etc/rc.d/S99bench-agent -> ../init.d/bench-agent` and direct `/dev/console` + `<5>/dev/kmsg` logging so `procd` actually executes `bench-agent` and emits `bench-agent: ready` on UART.
+  - `critical` (#2): Changed QEMU serial to `wait=on` and `CONFIG_BOOTDELAY=5` so QEMU pauses at instruction 0 until `uart_mux` attaches, eliminating the `docker compose up` startup race.
+  - `critical` (#3): Switched `ARCH_SPECS["x86_64"]` disk image regex in `bench/lib/images.py` to `combined-efi.img.gz` so U-Boot `qemu-x86_64` boots base disks via UEFI (`bootflow`/`bootefi`), matching `aarch64`.
+  - `warning` (#4): Added `gcc-multilib` and `binman` dependencies (`uuid-dev`, `libgnutls28-dev`, `python3-pyelftools`, `python3-setuptools`, `swig`, `device-tree-compiler`, `python3-dev`) to `router-qemu/Dockerfile` builder stage.
+  - `warning` (#5): Separated bind mounts inside `router-qemu` (`run_dir/sock:/run/bench/sock`, `artifacts.disk_image:/images/base.img:ro`, `run_dir/disk.qcow2:/images/disk.qcow2`).
+  - `warning` (#6): Passed `--user <uid>:<gid>` to `docker run --rm --entrypoint qemu-img` so `disk.qcow2` is owned by the host user.
+  - `warning` (#7): Derived `tftp_server_ip` dynamically from `router.ctrl_ip`/`router.ctrl_netmask` in `compute_layout()` instead of hardcoding `10.99.0.1`.
