@@ -1,0 +1,404 @@
+#!/usr/bin/env python3
+"""Unified CLI controller for the OpenWrt-Bench virtual/HIL router bench."""
+
+from __future__ import annotations
+
+import argparse
+import subprocess
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from bench.lib import BENCH_RUN_DIR  # noqa: E402
+from bench.lib.compose import ComposeLayout, compute_layout  # noqa: E402
+from bench.lib.config import BenchConfig, ConfigError, load_bench_config  # noqa: E402
+from bench.lib.drivers import create_driver  # noqa: E402
+from bench.lib.drivers.base import BoardDriver  # noqa: E402
+from bench.lib.images import BenchArtifacts, ensure_bench_artifacts  # noqa: E402
+from bench.lib.tunnel import SshTunnelProvider, TunnelStatus  # noqa: E402
+from bench.lib.uart_mux import UartMuxClient, attach_interactive_console  # noqa: E402
+from bench.lib.uboot import UBootController, UBootError  # noqa: E402
+from bench.lib.wan import WanController  # noqa: E402
+
+
+def _placeholder_artifacts(cfg: BenchConfig) -> BenchArtifacts:
+    """Lightweight artifact descriptor for commands that do not invoke driver.prepare()."""
+    return BenchArtifacts(
+        version=cfg.router.openwrt_version,
+        arch=cfg.router.arch,
+        disk_fstype=cfg.router.disk_fstype,
+        disk_image=Path(),
+        kernel_image=Path(),
+        base_initramfs=Path(),
+    )
+
+
+def _strip_leading_dashdash(tokens: Sequence[str]) -> list[str]:
+    items = list(tokens)
+    if items and items[0] == "--":
+        return items[1:]
+    return items
+
+
+def resolve_node_container(cfg: BenchConfig, layout: ComposeLayout, node: str) -> str | None:
+    """Resolve a bench-ctl exec node name to its Docker container name, or None if invalid."""
+    mapping: dict[str, str] = {
+        "wan-gw": layout.wan_gw_container_name,
+        "tftp-ctrl": layout.tftp_container_name,
+    }
+    for host in cfg.topology.lan_hosts:
+        mapping[host] = f"{layout.project_name}-lan-{host}"
+    for host in cfg.topology.wan_hosts:
+        mapping[host] = f"{layout.project_name}-wan-{host}"
+    return mapping.get(node)
+
+
+def list_valid_nodes(cfg: BenchConfig) -> list[str]:
+    """Return sorted/ordered valid node names for bench-ctl exec."""
+    nodes = ["router"]
+    if cfg.router.driver == "qemu-docker":
+        nodes.extend(["wan-gw", "tftp-ctrl"])
+        nodes.extend(cfg.topology.lan_hosts)
+        nodes.extend(cfg.topology.wan_hosts)
+    return nodes
+
+
+def _print_tunnel_status(st: TunnelStatus) -> None:
+    state = "active" if st.active else "inactive"
+    print(f"Tunnels    : {state} ({st.control_socket})")
+    if not st.forwards:
+        print("  (no port forwards configured)")
+        return
+    for tun in st.forwards:
+        if tun.direction == "local":
+            mapping = f"127.0.0.1:{tun.local_port} -> router:{tun.remote_port}"
+        else:
+            mapping = f"router:{tun.remote_port} -> 127.0.0.1:{tun.local_port}"
+        print(f"  - {tun.name} ({tun.direction}): {mapping}")
+
+
+def _maybe_start_tunnels(
+    cfg: BenchConfig,
+    tunnels: SshTunnelProvider,
+    *,
+    boot_mode: str,
+    no_tunnels: bool,
+) -> None:
+    if boot_mode != "tftp":
+        print(
+            "==> Skipping SSH tunnels (boot_mode='disk' does not inject bench overlay). "
+            "Use 'bench-ctl console' for UART access."
+        )
+        return
+    if cfg.overlay.ssh_pubkey is None:
+        print(
+            "==> Skipping SSH tunnels (overlay.ssh_pubkey is disabled). "
+            "Use 'bench-ctl console' for UART access."
+        )
+        return
+    if no_tunnels:
+        print("==> Skipping SSH tunnels (--no-tunnels requested).")
+        return
+
+    print(f"==> Waiting for SSH on {tunnels.target_host}...")
+    tunnels.wait_ready(timeout=45.0)
+    print("==> Starting SSH ControlMaster and configured tunnels...")
+    tunnels.start()
+    _print_tunnel_status(tunnels.status())
+
+
+def _cmd_up(args: argparse.Namespace, cfg: BenchConfig, run_dir: Path) -> int:
+    boot_mode = args.boot or cfg.router.boot_mode
+    print(f"==> Ensuring OpenWrt bench artifacts for '{cfg.name}' ({cfg.router.arch})...")
+    artifacts = ensure_bench_artifacts(cfg, force=args.force_images)
+    driver = create_driver(cfg, run_dir, artifacts)
+    layout = compute_layout(cfg)
+    tunnels = SshTunnelProvider(cfg, driver, run_dir)
+
+    print("==> Preparing bench runtime and overlay...")
+    driver.prepare(rebuild_overlay=True)
+    print("==> Starting router and network topology...")
+    driver.start()
+
+    print(f"==> Booting OpenWrt via U-Boot ({boot_mode})...")
+    with UartMuxClient(driver.mux_socket_path()) as client:
+        uboot = UBootController(client, cfg, layout)
+        result = uboot.boot(boot_mode=boot_mode)
+    print(
+        f"==> OpenWrt ready ({result.boot_mode}, {result.arch}) in "
+        f"{result.elapsed_seconds:.1f}s (marker: {result.ready_marker})."
+    )
+
+    _maybe_start_tunnels(cfg, tunnels, boot_mode=boot_mode, no_tunnels=args.no_tunnels)
+    return 0
+
+
+def _cmd_down(cfg: BenchConfig, driver: BoardDriver, tunnels: SshTunnelProvider) -> int:
+    print(f"==> Stopping bench '{cfg.name}'...")
+    tunnels.stop()
+    driver.stop()
+    print(f"==> Bench '{cfg.name}' stopped.")
+    return 0
+
+
+def _cmd_status(cfg: BenchConfig, run_dir: Path, driver: BoardDriver, tunnels: SshTunnelProvider) -> int:
+    layout = compute_layout(cfg)
+    running = driver.is_running()
+    mux_sock = driver.mux_socket_path()
+    pid_file = run_dir / "sock/uart-mux.pid"
+    mux_pid = pid_file.read_text(encoding="utf-8").strip() if pid_file.is_file() else "none"
+    mux_state = f"ready (pid {mux_pid})" if mux_sock.exists() else "inactive"
+
+    print(f"Profile    : {cfg.name}")
+    print(f"Arch       : {cfg.router.arch} ({cfg.router.driver})")
+    print(f"Router     : {'running' if running else 'stopped'} (mgmt {driver.router_mgmt_ip()})")
+    print(f"UART Mux   : {mux_state} ({mux_sock})")
+    print(f"UART Log   : {driver.uart_log_path()}")
+
+    if cfg.router.driver == "qemu-docker":
+        res = subprocess.run(
+            [
+                "docker",
+                "ps",
+                "-a",
+                "--filter",
+                f"label=com.docker.compose.project={layout.project_name}",
+                "--format",
+                "{{.Names}}\t{{.Status}}",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        print("Containers :")
+        lines = [ln for ln in res.stdout.splitlines() if ln.strip()] if res.returncode == 0 else []
+        if not lines:
+            print("  (none)")
+        else:
+            for ln in lines:
+                print(f"  - {ln}")
+
+    _print_tunnel_status(tunnels.status())
+    return 0
+
+
+def _cmd_reboot(args: argparse.Namespace, cfg: BenchConfig, run_dir: Path) -> int:
+    boot_mode = args.boot or cfg.router.boot_mode
+    if boot_mode == "tftp":
+        artifacts = ensure_bench_artifacts(cfg, force=False)
+    else:
+        artifacts = _placeholder_artifacts(cfg)
+    driver = create_driver(cfg, run_dir, artifacts)
+    layout = compute_layout(cfg)
+    tunnels = SshTunnelProvider(cfg, driver, run_dir)
+
+    print(f"==> Stopping active tunnels before reboot ({cfg.name})...")
+    tunnels.stop()
+
+    if boot_mode == "tftp":
+        print("==> Rebuilding TFTP overlay before reboot...")
+        driver.prepare(rebuild_overlay=True)
+
+    print(f"==> Resetting router and booting via U-Boot ({boot_mode})...")
+    with UartMuxClient(driver.mux_socket_path()) as client:
+        driver.reset()
+        uboot = UBootController(client, cfg, layout)
+        result = uboot.boot(boot_mode=boot_mode)
+    print(
+        f"==> OpenWrt ready ({result.boot_mode}, {result.arch}) in "
+        f"{result.elapsed_seconds:.1f}s (marker: {result.ready_marker})."
+    )
+
+    _maybe_start_tunnels(cfg, tunnels, boot_mode=boot_mode, no_tunnels=args.no_tunnels)
+    return 0
+
+
+def _cmd_console(driver: BoardDriver) -> int:
+    mux_sock = driver.mux_socket_path()
+    print(f"==> Attaching to UART console ({mux_sock}). Press Ctrl-] to detach.", flush=True)
+    attach_interactive_console(mux_sock)
+    print("\n==> Detached from UART console.")
+    return 0
+
+
+def _cmd_ssh(args: argparse.Namespace, tunnels: SshTunnelProvider) -> int:
+    cmd = _strip_leading_dashdash(args.cmd)
+    if cmd:
+        return tunnels.exec_ssh(cmd, interactive=False)
+    return tunnels.exec_ssh(None, interactive=True)
+
+
+def _cmd_exec(args: argparse.Namespace, cfg: BenchConfig, tunnels: SshTunnelProvider) -> int:
+    cmd = _strip_leading_dashdash(args.cmd)
+    if not cmd:
+        print("Error: 'bench-ctl exec <node> <cmd...>' requires a command to execute.", file=sys.stderr)
+        return 2
+
+    if args.node == "router":
+        return tunnels.exec_ssh(cmd, interactive=False)
+
+    if cfg.router.driver != "qemu-docker":
+        valid = ", ".join(list_valid_nodes(cfg))
+        print(
+            f"Error: Unknown node '{args.node}' for driver '{cfg.router.driver}'. Valid nodes: {valid}",
+            file=sys.stderr,
+        )
+        return 2
+
+    layout = compute_layout(cfg)
+    container = resolve_node_container(cfg, layout, args.node)
+    if container is None:
+        valid = ", ".join(list_valid_nodes(cfg))
+        print(f"Error: Unknown node '{args.node}'. Valid nodes: {valid}", file=sys.stderr)
+        return 2
+
+    docker_cmd = ["docker", "exec"]
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        docker_cmd.append("-it")
+    docker_cmd.extend([container, *cmd])
+    res = subprocess.run(docker_cmd, check=False)
+    return res.returncode
+
+
+def _cmd_tunnels(args: argparse.Namespace, tunnels: SshTunnelProvider) -> int:
+    action = args.action
+    if action == "up":
+        tunnels.wait_ready(timeout=30.0)
+        tunnels.start()
+        _print_tunnel_status(tunnels.status())
+        return 0
+    if action == "down":
+        tunnels.stop()
+        print("==> SSH tunnels stopped.")
+        return 0
+    _print_tunnel_status(tunnels.status())
+    return 0
+
+
+def _cmd_wan(args: argparse.Namespace, cfg: BenchConfig) -> int:
+    if cfg.router.driver != "qemu-docker":
+        raise RuntimeError(f"'bench-ctl wan' is only supported for qemu-docker benches (not '{cfg.router.driver}').")
+    wan = WanController(compute_layout(cfg))
+    if args.wan_cmd == "internet":
+        enabled = args.state == "on"
+        wan.set_internet(enabled)
+        print(f"==> WAN internet NAT {'enabled' if enabled else 'disabled'}.")
+        return 0
+    if args.wan_cmd == "link":
+        up = args.state == "up"
+        wan.set_link(up)
+        print(f"==> WAN link set {'up' if up else 'down'}.")
+        return 0
+    if args.wan_cmd == "netem":
+        netem_args = _strip_leading_dashdash(args.netem_args)
+        if not netem_args:
+            print("Error: 'bench-ctl wan netem' requires 'clear' or tc netem arguments.", file=sys.stderr)
+            return 2
+        if netem_args == ["clear"]:
+            wan.clear_netem()
+            print("==> WAN netem qdisc cleared.")
+            return 0
+        wan.set_netem(netem_args)
+        print(f"==> WAN netem applied: {' '.join(netem_args)}")
+        return 0
+    return 2
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="bench-ctl",
+        description="Unified controller for OpenWrt-Bench virtual (QEMU/Docker) and physical routers.",
+    )
+    parser.add_argument(
+        "-c",
+        "--config",
+        default=None,
+        help="Bench config profile name (under bench/config/) or explicit .toml path (default: default.toml).",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_up = sub.add_parser("up", help="Start bench topology, boot OpenWrt via U-Boot, and open SSH tunnels.")
+    p_up.add_argument("--boot", choices=("tftp", "disk"), default=None, help="Override boot mode (default from config).")
+    p_up.add_argument("--no-tunnels", action="store_true", help="Do not start SSH ControlMaster or port forwards.")
+    p_up.add_argument("--force-images", action="store_true", help="Re-download OpenWrt base images.")
+
+    sub.add_parser("down", help="Stop SSH tunnels, UART mux, and Docker topology cleanly.")
+    sub.add_parser("status", help="Show bench profile, container, UART mux, and tunnel status.")
+
+    p_reboot = sub.add_parser("reboot", help="Reset the router and reboot via U-Boot (rebuilds TFTP overlay).")
+    p_reboot.add_argument("--boot", choices=("tftp", "disk"), default=None, help="Override boot mode.")
+    p_reboot.add_argument("--no-tunnels", action="store_true", help="Do not restart SSH tunnels after reboot.")
+
+    sub.add_parser("console", help="Attach interactively to the router UART console (Ctrl-] to detach).")
+
+    p_ssh = sub.add_parser("ssh", help="Open an SSH shell or run a command on the router.")
+    p_ssh.add_argument("cmd", nargs=argparse.REMAINDER, help="Optional remote command to run.")
+
+    p_exec = sub.add_parser("exec", help="Execute a command on router (SSH) or a topology container (docker exec).")
+    p_exec.add_argument("node", help="Target node name (router, wan-gw, tftp-ctrl, lan1, wan1, ...).")
+    p_exec.add_argument("cmd", nargs=argparse.REMAINDER, help="Command and arguments to execute.")
+
+    p_tun = sub.add_parser("tunnels", help="Manage SSH ControlMaster port forwards.")
+    p_tun.add_argument("action", nargs="?", choices=("up", "down", "status"), default="status")
+
+    p_wan = sub.add_parser("wan", help="Control wan-gw outbound internet, WAN link state, and tc netem.")
+    wan_sub = p_wan.add_subparsers(dest="wan_cmd", required=True)
+
+    p_inet = wan_sub.add_parser("internet", help="Toggle outbound internet NAT on wan-gw.")
+    p_inet.add_argument("state", choices=("on", "off"))
+
+    p_link = wan_sub.add_parser("link", help="Bring wan-gw WAN interface up or down.")
+    p_link.add_argument("state", choices=("up", "down"))
+
+    p_netem = wan_sub.add_parser("netem", help="Apply tc netem rules or 'clear' existing impairment.")
+    p_netem.add_argument("netem_args", nargs=argparse.REMAINDER, help="e.g. 'delay 50ms loss 1%%' or 'clear'.")
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    try:
+        cfg = load_bench_config(args.config)
+        run_dir = BENCH_RUN_DIR / cfg.name
+
+        if args.command == "up":
+            return _cmd_up(args, cfg, run_dir)
+        if args.command == "reboot":
+            return _cmd_reboot(args, cfg, run_dir)
+        if args.command == "wan":
+            return _cmd_wan(args, cfg)
+
+        driver = create_driver(cfg, run_dir, _placeholder_artifacts(cfg))
+        tunnels = SshTunnelProvider(cfg, driver, run_dir)
+
+        if args.command == "down":
+            return _cmd_down(cfg, driver, tunnels)
+        if args.command == "status":
+            return _cmd_status(cfg, run_dir, driver, tunnels)
+        if args.command == "console":
+            return _cmd_console(driver)
+        if args.command == "ssh":
+            return _cmd_ssh(args, tunnels)
+        if args.command == "exec":
+            return _cmd_exec(args, cfg, tunnels)
+        if args.command == "tunnels":
+            return _cmd_tunnels(args, tunnels)
+    except (ConfigError, FileNotFoundError, ValueError, RuntimeError, TimeoutError, UBootError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        return 130
+
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
