@@ -10,8 +10,10 @@ import signal
 import socket
 import stat
 import sys
+import termios
 import threading
 import time
+import tty
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -305,6 +307,69 @@ class UartMuxClient:
                     return hit
         finally:
             sel.close()
+
+
+def attach_interactive_console(
+    mux_socket_path: Path,
+    *,
+    escape_byte: int = 0x1D,
+    stdin_fd: int | None = None,
+    stdout_fd: int | None = None,
+) -> None:
+    """Attach an interactive raw-TTY terminal to mux.sock; press Ctrl-] (0x1D) to detach."""
+    in_fd = sys.stdin.fileno() if stdin_fd is None else stdin_fd
+    out_fd = sys.stdout.fileno() if stdout_fd is None else stdout_fd
+
+    if not os.isatty(in_fd):
+        raise RuntimeError("Interactive UART console requires a TTY on stdin.")
+
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.connect(str(mux_socket_path))
+    sock.setblocking(False)
+
+    old_termios = termios.tcgetattr(in_fd)
+    sel = selectors.DefaultSelector()
+    try:
+        tty.setraw(in_fd)
+        sel.register(in_fd, selectors.EVENT_READ, data="stdin")
+        sel.register(sock, selectors.EVENT_READ, data="sock")
+
+        escape_bytes = bytes([escape_byte])
+        while True:
+            events = sel.select(timeout=0.2)
+            for key, _mask in events:
+                if key.data == "stdin":
+                    data = os.read(in_fd, 1024)
+                    if not data:
+                        return
+                    esc_pos = data.find(escape_bytes)
+                    if esc_pos != -1:
+                        if esc_pos > 0:
+                            sock.setblocking(True)
+                            sock.sendall(data[:esc_pos])
+                            sock.setblocking(False)
+                        return
+                    sock.setblocking(True)
+                    sock.sendall(data)
+                    sock.setblocking(False)
+                elif key.data == "sock":
+                    try:
+                        chunk = sock.recv(4096)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        return
+                    os.write(out_fd, chunk)
+    finally:
+        sel.close()
+        try:
+            termios.tcsetattr(in_fd, termios.TCSADRAIN, old_termios)
+        except termios.error:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
 
 
 def _main() -> None:

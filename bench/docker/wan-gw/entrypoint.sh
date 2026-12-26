@@ -16,16 +16,34 @@ fi
 
 UPLINK_IFACE="$(ip route show default | awk '{print $5; exit}')"
 
+# Persist discovered interface names before flushing Docker IP so runtime WanController
+# can reliably toggle internet, link state, and tc netem.
+cat > /run/wan-gw.env <<EOF
+WAN_IFACE=${WAN_IFACE}
+UPLINK_IFACE=${UPLINK_IFACE}
+EOF
+
 ip addr flush dev "$WAN_IFACE"
 ip addr add "$WAN_IP" dev "$WAN_IFACE"
 ip link set "$WAN_IFACE" up
 
 echo "[wan-gw] WAN_IFACE=${WAN_IFACE} (${WAN_IP}) UPLINK_IFACE=${UPLINK_IFACE:-none} INTERNET=${ENABLE_INTERNET}"
 
-if [ "$ENABLE_INTERNET" = "1" ] && [ -n "$UPLINK_IFACE" ]; then
-    iptables -t nat -A POSTROUTING -o "$UPLINK_IFACE" -j MASQUERADE
-    iptables -A FORWARD -i "$WAN_IFACE" -o "$UPLINK_IFACE" -j ACCEPT
-    iptables -A FORWARD -i "$UPLINK_IFACE" -o "$WAN_IFACE" -m state --state RELATED,ESTABLISHED -j ACCEPT
+# Dedicated chains for idempotent runtime internet toggling
+iptables -t nat -N BENCH_NAT 2>/dev/null || iptables -t nat -F BENCH_NAT
+iptables -t nat -C POSTROUTING -j BENCH_NAT 2>/dev/null || iptables -t nat -I POSTROUTING 1 -j BENCH_NAT
+
+iptables -N BENCH_INTERNET 2>/dev/null || iptables -F BENCH_INTERNET
+iptables -C FORWARD -j BENCH_INTERNET 2>/dev/null || iptables -I FORWARD 1 -j BENCH_INTERNET
+
+if [ -n "$UPLINK_IFACE" ]; then
+    if [ "$ENABLE_INTERNET" = "1" ]; then
+        iptables -t nat -A BENCH_NAT -o "$UPLINK_IFACE" -j MASQUERADE
+        iptables -A BENCH_INTERNET -i "$WAN_IFACE" -o "$UPLINK_IFACE" -j ACCEPT
+        iptables -A BENCH_INTERNET -i "$UPLINK_IFACE" -o "$WAN_IFACE" -m state --state RELATED,ESTABLISHED -j ACCEPT
+    else
+        iptables -A BENCH_INTERNET -i "$WAN_IFACE" -o "$UPLINK_IFACE" -j DROP
+    fi
 fi
 
 if [ -n "$NETEM_OPTS" ]; then

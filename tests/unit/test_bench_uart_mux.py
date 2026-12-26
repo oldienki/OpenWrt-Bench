@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import pty
 import socket
 import sys
 import tempfile
@@ -187,6 +189,75 @@ class TestBenchUartMux(unittest.TestCase):
                     c1.read_until([b"=> "], timeout=0.25)
                 self.assertIn("noise-without-prompt", str(ctx.exception))
         finally:
+            mux.stop()
+            mux_thread.join(timeout=2.0)
+            backend.close()
+
+    def test_interactive_console_pty_detach_and_non_tty_error(self) -> None:
+        """attach_interactive_console bridges PTY bytes, detaches on Ctrl-], and rejects non-TTY stdin."""
+        from bench.lib.uart_mux import UartMuxServer, attach_interactive_console
+
+        r_pipe, w_pipe = os.pipe()
+        try:
+            with self.assertRaises(RuntimeError):
+                attach_interactive_console(self.root / "unused.sock", stdin_fd=r_pipe, stdout_fd=w_pipe)
+        finally:
+            os.close(r_pipe)
+            os.close(w_pipe)
+
+        backend_sock = self.root / "uart.sock"
+        mux_sock = self.root / "mux.sock"
+        log_path = self.root / "uart.log"
+
+        backend = _FakeUartBackend(backend_sock)
+        backend.start()
+        mux = UartMuxServer(backend_sock, mux_sock, log_path)
+        mux_thread = threading.Thread(target=mux.serve_forever, daemon=True)
+        mux_thread.start()
+
+        master_fd, slave_fd = pty.openpty()
+        errors: list[BaseException] = []
+        try:
+            import select
+            import termios
+
+            self.assertTrue(backend.wait_connected(timeout=3.0))
+            self.assertTrue(mux.wait_ready(timeout=3.0))
+            orig_attrs = termios.tcgetattr(slave_fd)
+
+            def _run_console() -> None:
+                try:
+                    attach_interactive_console(mux_sock, stdin_fd=slave_fd, stdout_fd=slave_fd)
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            con_thread = threading.Thread(target=_run_console, daemon=True)
+            con_thread.start()
+
+            # Wait until attach_interactive_console is connected and forwarding bytes.
+            deadline = time.monotonic() + 2.0
+            rx_from_mux = bytearray()
+            while b"hello-tty" not in rx_from_mux and time.monotonic() < deadline:
+                backend.send_to_mux(b"hello-tty")
+                rlist, _, _ = select.select([master_fd], [], [], 0.1)
+                if rlist:
+                    rx_from_mux.extend(os.read(master_fd, 4096))
+            self.assertIn(b"hello-tty", rx_from_mux)
+
+            os.write(master_fd, b"abc\x1d")
+            con_thread.join(timeout=2.0)
+            self.assertFalse(con_thread.is_alive())
+            self.assertEqual(errors, [])
+
+            deadline = time.monotonic() + 2.0
+            while b"abc" not in backend.received and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertIn(b"abc", backend.received)
+            self.assertNotIn(b"\x1d", backend.received)
+            self.assertEqual(termios.tcgetattr(slave_fd), orig_attrs)
+        finally:
+            os.close(master_fd)
+            os.close(slave_fd)
             mux.stop()
             mux_thread.join(timeout=2.0)
             backend.close()
