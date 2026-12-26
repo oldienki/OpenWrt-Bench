@@ -72,10 +72,10 @@ class TestBenchTunnel(unittest.TestCase):
         run_dir = self.root / "r"
         prov = SshTunnelProvider(cfg, driver, run_dir)  # type: ignore[arg-type]
 
-        calls: list[list[str]] = []
+        calls: list[tuple[list[str], dict]] = []
 
-        def fake_run(cmd, **_kwargs):
-            calls.append(list(cmd))
+        def fake_run(cmd, **kwargs):
+            calls.append((list(cmd), dict(kwargs)))
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
         with mock.patch("bench.lib.tunnel.subprocess.run", side_effect=fake_run):
@@ -87,14 +87,17 @@ class TestBenchTunnel(unittest.TestCase):
             self.assertEqual(rc, 0)
             prov.stop()
 
-        start_cmd = next(c for c in calls if "-M" in c and "-fN" in c)
+        start_cmd, start_kwargs = next((c, kw) for c, kw in calls if "-M" in c and "-fN" in c)
+        self.assertFalse(start_kwargs.get("capture_output", False))
+        self.assertEqual(start_kwargs.get("stdout"), subprocess.DEVNULL)
+        self.assertEqual(start_kwargs.get("stdin"), subprocess.DEVNULL)
         self.assertIn("-L", start_cmd)
         self.assertIn("127.0.0.1:9100:127.0.0.1:9100", start_cmd)
         self.assertIn("-R", start_cmd)
         self.assertIn("9201:127.0.0.1:9200", start_cmd)
         self.assertTrue(any(arg.startswith("ProxyCommand=docker exec -i ") for arg in start_cmd))
-        self.assertTrue(any("-O" in c and "check" in c for c in calls))
-        self.assertTrue(any("-O" in c and "exit" in c for c in calls))
+        self.assertTrue(any("-O" in c and "check" in c for c, _ in calls))
+        self.assertTrue(any("-O" in c and "exit" in c for c, _ in calls))
 
     def test_edge_cases_long_socket_path_fallback_and_direct_physical_ssh(self) -> None:
         """Long run_dir falls back to /tmp/owrt-ssh-<sha8>.sock; physical driver omits ProxyCommand."""

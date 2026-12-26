@@ -145,10 +145,20 @@ class SshTunnelProvider(TunnelProvider):
                 cmd.extend(["-R", f"{tun.remote_port}:127.0.0.1:{tun.local_port}"])
         cmd.append(self.target_host)
 
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        log_path = self.run_dir / "logs/ssh-tunnel.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("wb") as err_file:
+            res = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=err_file,
+                check=False,
+            )
         if res.returncode != 0:
             self.control_socket.unlink(missing_ok=True)
-            raise RuntimeError(f"Failed to start SSH ControlMaster: {(res.stderr or res.stdout).strip()}")
+            err_text = log_path.read_text(encoding="utf-8", errors="replace").strip()
+            raise RuntimeError(f"Failed to start SSH ControlMaster: {err_text}")
 
     def status(self) -> TunnelStatus:
         res = subprocess.run(
