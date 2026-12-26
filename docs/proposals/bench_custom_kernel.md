@@ -57,7 +57,7 @@ Create and update the following modules:
 - **`_bench_lib.py` & `bench-add`**:
   - Move `prepare_kernel_source(kernel_ver: str) -> Path` from `bench-add` into `_bench_lib.py` so both `bench-add` and `bench/lib/kernel.py` share a single atomic downloader/verifier/extractor for `src/linux-<kver>`.
 - **`kconfig/openwrt-bench.fragment`**:
-  - Add a reusable base kernel config fragment tailored for QEMU + OpenWrt (`x86_64` and `aarch64`): `CONFIG_BLK_DEV_INITRD=y`, `CONFIG_RD_GZIP=y`, VirtIO PCI/MMIO/NET/BLK/CONSOLE/RNG, 8250 + PL011 serial consoles, `TMPFS`, `DEVTMPFS`, `OVERLAY_FS`, `SQUASHFS` (+ `XZ`), `EXT4_FS`, `VFAT_FS`, `BRIDGE`, `VLAN_8021Q`, full `NF_TABLES`/`fw4` (`NFT_CT`, `NFT_FIB*`, `NFT_NAT`, `NFT_MASQ`, `NFT_REJECT*`, `NFT_FLOW_OFFLOAD`, `NFT_LIMIT`, `NFT_LOG`, `NFT_QUEUE`, `NFT_SET_*`), `NET_SCHED` (`HTB`, `FQ_CODEL`, `INGRESS`, `NETEM`, `CLS_FW`, `CLS_U32`, `CLS_BPF`, `ACT_*`), `IFB`, `VETH`, `PPP`/`PPPOE`, `MODULES`, and `MODULE_UNLOAD`.
+  - Add a reusable base kernel config fragment tailored for QEMU + OpenWrt (`x86_64` and `aarch64`): `CONFIG_BLK_DEV_INITRD=y`, `CONFIG_RD_GZIP=y`, VirtIO PCI/MMIO/NET/BLK/CONSOLE/RNG, 8250 + PL011 serial consoles, `TMPFS`, `DEVTMPFS`, `OVERLAY_FS`, `SQUASHFS` (+ `XZ`), `EXT4_FS`, `VFAT_FS`, `BRIDGE`, `VLAN_8021Q`, full `NF_TABLES`/`fw4` (`NF_CONNTRACK_MARK`, `NF_CONNTRACK_EVENTS`, `NF_NAT`, `NFT_CT`, `NFT_FIB*`, `NFT_NAT`, `NFT_MASQ`, `NFT_REJECT*`, `NFT_FLOW_OFFLOAD`, `NF_FLOW_TABLE*`, `NFT_LIMIT`, `NFT_LOG`, `NFT_QUEUE`, `NFT_HASH`), `NET_SCHED` (`HTB`, `FQ_CODEL`, `INGRESS`, `NETEM`, `CLS_FW`, `CLS_U32`, `CLS_BPF`, `ACT_*`), `IFB`, `VETH`, `PPP`/`PPPOE`, `MODULES`, and `MODULE_UNLOAD`.
 - **`bench/lib/config.py`**:
   - Extend `RouterConfig` with optional `target: str | None = None` (referencing `[targets.<target>]` in root `targets.toml`).
   - Add frozen dataclass `KernelConfig`:
@@ -69,11 +69,11 @@ Create and update the following modules:
     - `image: Path | None = None` (required when `source == "path"`)
     - `modules_dir: Path | None = None` (optional when `source == "path"`)
   - Extend `OverlayConfig` with `autoload_kmods: tuple[str, ...] = ()`.
-  - Add `kernel: KernelConfig` to `BenchConfig` (defaulting to `source = "release"` when `[kernel]` is omitted so all existing configs remain 100% backward compatible).
+  - Add `kernel: KernelConfig = field(default_factory=KernelConfig)` to `BenchConfig` (defaulting to `source = "release"` when `[kernel]` is omitted or when callers instantiate `BenchConfig` programmatically, preserving 100% backward compatibility).
 - **`bench/lib/kernel.py`** (new module):
   - `ResolvedKernel(kernel_image: Path, kernel_release: str | None, modules_dir: Path | None, config_path: Path | None, source: str)`.
   - `detect_rootfs_kernel_version(base_cpio_gz: Path) -> str`: inspects `lib/modules/<ver>/` entries inside `base-rootfs.cpio.gz` using `read_concatenated_cpio_gz()`.
-  - `resolve_target_toolchain(target_name: str, openwrt_version: str, *, targets_file: Path, sdk_base_dir: Path, env_dir: Path) -> TargetToolchain`: loads `targets.toml`, validates `target_name`, locates the installed OpenWrt SDK toolchain (`sdk/<resolved_ver>-<slug>/staging_dir/toolchain-<staging_arch>_*/bin/*-openwrt-linux-*-gcc`, falling back to `env/<target>.sh` `TOOLCHAIN_DIR`/`STAGING_DIR` or any matching `sdk/*-<slug>` if version branch differs), and returns `(linux_arch, kernel_image_name, cross_prefix, toolchain_bin, staging_dir)`.
+  - `resolve_target_toolchain(target_name: str, openwrt_version: str, *, targets_file: Path, sdk_base_dir: Path, env_dir: Path) -> TargetToolchain`: loads `targets.toml`, validates `target_name`, locates the installed OpenWrt SDK toolchain offline-first (checking `env/<target>.sh` `TOOLCHAIN_DIR`/`STAGING_DIR`, then exact `sdk/<openwrt_version>-<slug>`, then version-sorted `sdk/<branch>.*-<slug>` matches), and returns `(linux_arch, kernel_image_name, cross_prefix, toolchain_bin, staging_dir)`.
   - `compute_kernel_config_digest(fragments, options, localversion) -> str`: deterministic 8-hex-char SHA-256 over fragment file contents, normalized `kconfig_options`, and `localversion`.
   - `build_bench_kernel(cfg, *, kernel_ver, openwrt_version, force=False, ...) -> ResolvedKernel`:
     - Output directory: `bench/images/kernels/<kernel_ver>-<linux_arch>-<cfg_sha8>/` containing `kernel.bin`, `utsrelease`, `.config`, `build/`, and optional `modules/lib/modules/<utsrelease>/`.
@@ -92,7 +92,7 @@ Create and update the following modules:
 - **`bench/lib/drivers/qemu_docker.py`**:
   - Pass `modules_dir=self.artifacts.modules_dir` and `kernel_release=self.artifacts.kernel_release` into `build_overlay_cpio_gz()`.
 - **`bench/bench-ctl`**:
-  - Add `--force-kernel` to `bench-ctl up`.
+  - Add `--force-kernel` to `bench-ctl up` and `bench-ctl reboot`.
   - Add `bench-ctl kernel [build|info]` (`build [--force]` builds/resolves the configured kernel without booting the router; `info` prints resolved source, target, version, image path, and modules status).
 - **`bench/config/`**:
   - Add `target = "x86_64"` to `bench/config/qemu-x86_64.toml` and `target = "armsr_armv8"` to `bench/config/qemu-aarch64.toml` (keeping default `source = "release"`).
@@ -119,7 +119,7 @@ flowchart TD
 - `RouterConfig`: adds `target: str | None = None`.
 - `KernelConfig`: new frozen dataclass (`source`, `version`, `localversion`, `kconfig_fragments`, `kconfig_options`, `image`, `modules_dir`).
 - `OverlayConfig`: adds `autoload_kmods: tuple[str, ...] = ()`.
-- `BenchConfig`: adds `kernel: KernelConfig`.
+- `BenchConfig`: adds `kernel: KernelConfig = field(default_factory=KernelConfig)`.
 - `BenchArtifacts`: adds `modules_dir: Path | None = None` and `kernel_release: str | None = None`.
 - `ResolvedKernel` & `TargetToolchain`: new frozen dataclasses in `bench/lib/kernel.py`.
 
@@ -214,7 +214,7 @@ Execute this proposal using [agentic/WORKFLOW.md](agentic/WORKFLOW.md) under the
      - If `cfg.overlay.autoload_kmods` is non-empty, write `etc/modules.d/99-bench-kmods` (`"\n".join(autoload_kmods) + "\n"`).
   2. In `bench/lib/images.py`, add `modules_dir` and `kernel_release` to `BenchArtifacts` and call `resolve_bench_kernel()` in `ensure_bench_artifacts(cfg, *, force=False, force_kernel=False, ...)`.
   3. In `bench/lib/drivers/qemu_docker.py`, pass `modules_dir` and `kernel_release` from `self.artifacts` into `build_overlay_cpio_gz()`.
-  4. In `bench/bench-ctl`, add `up --force-kernel` and `kernel [build [--force]|info]`.
+  4. In `bench/bench-ctl`, add `up --force-kernel`, `reboot --force-kernel`, and `kernel [build [--force]|info]`.
 - **Tips and hints:**
   - In `CpioNewcWriter`, remember that parent directories must be added before child files/symlinks (or ensure unique directory creation tracking so duplicate directory headers aren't emitted).
   - Verify `bench-ctl kernel info` works offline without triggering compilation or network downloads when artifacts already exist (or prints planned paths cleanly).
@@ -301,3 +301,12 @@ Aligned with [docs/TESTING_NOTES.md](docs/TESTING_NOTES.md) (Tiers 1–3):
 ## 9. Open Questions
 
 None.
+
+## Validation Record
+
+- **Validated:** 2026-12-26 (per [VALIDATE.md](agentic/VALIDATE.md))
+- **Findings:** 1 critical, 2 warnings, 1 note — all 4 resolved in place:
+  - `critical` (#1): Added `field(default_factory=KernelConfig)` default on `BenchConfig.kernel` (plus defaults on `RouterConfig.target`, `OverlayConfig.autoload_kmods`, and `BenchArtifacts.{modules_dir,kernel_release}`) so existing callers and 6 unit test suites constructing `BenchConfig` remain backward compatible.
+  - `warning` (#2): Verified all Kconfig symbols against `src/linux-6.6.144`; removed non-existent `CONFIG_NFT_SET_{HASH,RBTREE,PIPAPO}` symbols (built directly into `CONFIG_NF_TABLES`) and explicitly added `CONFIG_NF_NAT=y`, `CONFIG_NF_CONNTRACK_MARK=y`, and `CONFIG_NF_CONNTRACK_EVENTS=y`.
+  - `warning` (#3): Specified offline-first SDK lookup in `resolve_target_toolchain()` (`env/<target>.sh` -> `sdk/<ver>-<slug>` -> newest `sdk/<branch>.*-<slug>`) so `bench-ctl kernel build|info` works cleanly offline when `openwrt_version` is a branch (`"24.10"`).
+  - `note` (#4): Added `--force-kernel` to `bench-ctl reboot` in addition to `bench-ctl up`.
