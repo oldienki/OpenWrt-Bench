@@ -1,0 +1,31 @@
+#!/bin/sh
+# Configure OpenWrt bench control-LAN interface (eth2) and firewall zone on first boot.
+
+CTRL_ENV="/etc/bench-ctrl.env"
+CONTROL_LAN="0"
+CTRL_IP="10.99.0.2"
+CTRL_NETMASK="255.255.255.0"
+
+if [ -f "$CTRL_ENV" ]; then
+    # shellcheck disable=SC1090
+    . "$CTRL_ENV"
+fi
+
+if [ "$CONTROL_LAN" = "1" ]; then
+    uci set network.ctrl=interface
+    uci set network.ctrl.device='eth2'
+    uci set network.ctrl.proto='static'
+    uci set network.ctrl.ipaddr="$CTRL_IP"
+    uci set network.ctrl.netmask="$CTRL_NETMASK"
+    uci commit network
+
+    uci set firewall.ctrl=zone
+    uci set firewall.ctrl.name='ctrl'
+    uci set firewall.ctrl.network='ctrl'
+    uci set firewall.ctrl.input='ACCEPT'
+    uci set firewall.ctrl.output='ACCEPT'
+    uci set firewall.ctrl.forward='REJECT'
+    uci commit firewall
+fi
+
+exit 0

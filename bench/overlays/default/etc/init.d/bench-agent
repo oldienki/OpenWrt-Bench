@@ -1,0 +1,12 @@
+#!/bin/sh /etc/rc.common
+# OpenWrt-Bench Phase 1 readiness and agent hook (procd).
+
+START=99
+USE_PROCD=1
+
+start_service() {
+    logger -t bench-agent "bench-agent: ready"
+    if [ -w /dev/kmsg ]; then
+        echo "bench-agent: ready" > /dev/kmsg 2>/dev/null || true
+    fi
+}
