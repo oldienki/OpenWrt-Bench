@@ -272,8 +272,19 @@ def build_overlay_cpio_gz(
     return dest
 
 
-def assemble_initramfs(base_cpio_gz: Path, overlay_cpio_gz: Path, dest: Path) -> Path:
-    """Concatenate base-rootfs.cpio.gz and overlay.cpio.gz atomically for Linux initramfs boot."""
+def assemble_initramfs(
+    base_cpio_gz: Path,
+    overlay_cpio_gz: Path,
+    dest: Path,
+    *,
+    compress: bool = True,
+) -> Path:
+    """Concatenate base-rootfs.cpio.gz and overlay.cpio.gz atomically for Linux initramfs boot.
+
+    When compress=False, decompresses both gzip members and writes a 4-byte-aligned raw SVR4
+    newc cpio stream so kernels compiled without CONFIG_RD_GZIP (e.g. OpenWrt armsr/armv8)
+    unpack both base and overlay natively.
+    """
     if not base_cpio_gz.is_file():
         raise FileNotFoundError(f"Base initramfs archive not found: {base_cpio_gz}")
     if not overlay_cpio_gz.is_file():
@@ -285,9 +296,15 @@ def assemble_initramfs(base_cpio_gz: Path, overlay_cpio_gz: Path, dest: Path) ->
 
     try:
         with tmp_path.open("wb") as out:
-            for src in (base_cpio_gz, overlay_cpio_gz):
-                with src.open("rb") as inp:
-                    shutil.copyfileobj(inp, out, length=1024 * 1024)
+            if compress:
+                for src in (base_cpio_gz, overlay_cpio_gz):
+                    with src.open("rb") as inp:
+                        shutil.copyfileobj(inp, out, length=1024 * 1024)
+            else:
+                for src in (base_cpio_gz, overlay_cpio_gz):
+                    raw = gzip.decompress(src.read_bytes())
+                    out.write(raw)
+                    out.write(_pad4(len(raw)))
         tmp_path.replace(dest)
     except BaseException:
         tmp_path.unlink(missing_ok=True)

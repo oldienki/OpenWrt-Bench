@@ -173,6 +173,14 @@ class TestBenchOverlay(unittest.TestCase):
         self.assertNotIn("etc/dropbear/authorized_keys", final_map)
         self.assertIn(b"CONTROL_LAN=0", final_map["etc/bench-ctrl.env"][1])
 
+        # Also verify uncompressed mode (for kernels without CONFIG_RD_GZIP like OpenWrt armsr/armv8)
+        raw_combined = self.root / "initramfs.cpio"
+        assemble_initramfs(base_cpio, ovl_cpio, raw_combined, compress=False)
+        raw_bytes = raw_combined.read_bytes()
+        self.assertTrue(raw_bytes.startswith(b"070701"))
+        self.assertEqual(len(raw_bytes) % 4, 0)
+        self.assertIn(b"OVERLAY_BANNER\n", raw_bytes)
+
     def test_negative_cases_missing_external_pubkey_or_extra_dir_fails_cleanly(self) -> None:
         """Missing external ssh_pubkey or extra_dir raises FileNotFoundError and leaves no .tmp files."""
         from bench.lib.overlay import build_overlay_cpio_gz

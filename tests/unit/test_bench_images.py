@@ -154,7 +154,8 @@ class TestBenchImages(unittest.TestCase):
                     w.add_file("init", b"#!/bin/sh\n", mode=0o755)
                     w.finish()
             elif dest.name.endswith(".img.gz"):
-                dest.write_bytes(gzip.compress(b"SQUASHFS_DISK_BYTES"))
+                # Append OpenWrt-style trailing fwtool metadata after gzip EOF to verify _gunzip_atomic ignores it
+                dest.write_bytes(gzip.compress(b"SQUASHFS_DISK_BYTES") + b"# fwtool trailing metadata\x00")
             else:
                 dest.write_bytes(b"KERNEL_BYTES")
 

@@ -16,9 +16,12 @@ find_iface_by_prefix() {
     ip -o -4 addr show | awk -v p="$prefix" '$4 ~ "^" p {print $2; exit}'
 }
 
+SUBNET_IDX="${BENCH_SUBNET_INDEX:-0}"
+
 setup_tap_bridge() {
-    local role="$1"
-    local prefix="$2"
+    local idx="$1"
+    local role="$2"
+    local prefix="$3"
     local iface
     iface="$(find_iface_by_prefix "$prefix")"
     if [[ -z "$iface" ]]; then
@@ -27,8 +30,10 @@ setup_tap_bridge() {
         exit 1
     fi
 
+    # Use a dedicated QEMU MAC distinct from the container ethX MAC so br-${role}
+    # does not treat QEMU's MAC as a local bridge FDB address and swallow replies.
     local mac
-    mac="$(cat "/sys/class/net/${iface}/address")"
+    printf -v mac '52:54:00:be:%02x:%02x' "$SUBNET_IDX" "$idx"
     local tap="tap-${role}"
     local br="br-${role}"
 
@@ -48,15 +53,15 @@ setup_tap_bridge() {
 NET_ARGS=()
 
 # Strict OpenWrt NIC ordering:
-#   NIC 0 (virtio#0 / eth0 in OpenWrt) = LAN
-#   NIC 1 (virtio#1 / eth1 in OpenWrt) = WAN
-#   NIC 2 (virtio#2 / eth2 in OpenWrt) = CTRL (optional)
+#   NIC 0 (eth0 in OpenWrt) = LAN
+#   NIC 1 (eth1 in OpenWrt) = WAN
+#   NIC 2 (eth2 in OpenWrt) = CTRL (optional)
 add_nic() {
     local idx="$1"
     local role="$2"
     local prefix="$3"
     local res tap mac
-    res="$(setup_tap_bridge "$role" "$prefix")"
+    res="$(setup_tap_bridge "$idx" "$role" "$prefix")"
     tap="${res%%:*}"
     mac="${res#*:}"
     echo "[router-qemu] NIC ${idx} (${role}): tap=${tap} mac=${mac}"

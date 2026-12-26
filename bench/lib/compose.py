@@ -206,6 +206,7 @@ def build_compose_spec(
         "BENCH_RAM_MB": str(cfg.router.ram_mb),
         "BENCH_CPUS": str(cfg.router.cpus),
         "BENCH_USE_KVM": cfg.router.kvm,
+        "BENCH_SUBNET_INDEX": str(cfg.topology.subnet_index),
         "BENCH_SOCK_DIR": "/run/bench/sock",
         "BENCH_DISK_IMAGE": "/images/disk.qcow2",
         "LAN_MATCH_PREFIX": layout.lan_prefix,

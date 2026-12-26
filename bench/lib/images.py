@@ -6,6 +6,7 @@ import gzip
 import shutil
 import tarfile
 import urllib.request
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -99,12 +100,27 @@ def _copy_atomic(src: Path, dest: Path) -> Path:
 
 
 def _gunzip_atomic(src_gz: Path, dest: Path) -> Path:
+    """Decompress a single gzip stream atomically, ignoring OpenWrt trailing fwtool metadata."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dest.parent / f".{dest.name}.tmp"
     tmp_path.unlink(missing_ok=True)
     try:
-        with gzip.open(src_gz, "rb") as inp, tmp_path.open("wb") as out:
-            shutil.copyfileobj(inp, out, length=1024 * 1024)
+        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        with src_gz.open("rb") as inp, tmp_path.open("wb") as out:
+            while True:
+                chunk = inp.read(1024 * 1024)
+                if not chunk:
+                    break
+                data = decomp.decompress(chunk)
+                if data:
+                    out.write(data)
+                if decomp.eof:
+                    break
+            tail = decomp.flush()
+            if tail:
+                out.write(tail)
+            if not decomp.eof:
+                raise gzip.BadGzipFile(f"Truncated or invalid gzip stream: {src_gz}")
         tmp_path.replace(dest)
     except BaseException:
         tmp_path.unlink(missing_ok=True)

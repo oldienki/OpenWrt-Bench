@@ -15,10 +15,12 @@ AUTOBOOT_PATTERNS = (
     b"Hit any key to stop autoboot",
     UBOOT_PROMPT,
 )
-OPENWRT_READY_PATTERNS = (
+TFTP_READY_PATTERNS = (
     b"bench-agent: ready",
-    b"Please press Enter to activate this console.",
+)
+DISK_READY_PATTERNS = (
     b"procd: - init complete -",
+    b"Please press Enter to activate this console.",
 )
 TFTP_RESULT_PATTERNS = (
     b"Bytes transferred =",
@@ -108,12 +110,12 @@ class UBootController:
             raise UBootError(f"U-Boot did not return to prompt after '{cmd}': {exc}") from exc
         return out + tail
 
-    def _wait_openwrt_ready(self, timeout: float) -> str:
+    def _wait_openwrt_ready(self, patterns: tuple[bytes, ...], timeout: float) -> str:
         try:
-            idx, _ = self.client.read_until(OPENWRT_READY_PATTERNS, timeout=timeout)
+            idx, _ = self.client.read_until(patterns, timeout=timeout)
         except (TimeoutError, EOFError) as exc:
             raise UBootError(f"OpenWrt did not reach ready state within {timeout}s: {exc}") from exc
-        return OPENWRT_READY_PATTERNS[idx].decode("ascii")
+        return patterns[idx].decode("ascii")
 
     def boot(self, *, boot_mode: str | None = None, timeout: float = 180.0) -> UBootBootResult:
         """Intercept U-Boot and boot either 'tftp' (kernel+initramfs) or 'disk' (base image)."""
@@ -140,7 +142,7 @@ class UBootController:
             else:
                 self.client.send_line("boot")
             remaining = max(15.0, timeout - (time.monotonic() - started))
-            marker = self._wait_openwrt_ready(timeout=remaining)
+            marker = self._wait_openwrt_ready(DISK_READY_PATTERNS, timeout=remaining)
             return UBootBootResult(
                 boot_mode="disk",
                 arch=arch,
@@ -160,19 +162,19 @@ class UBootController:
 
         if arch == "aarch64":
             self._tftp_load("0x40200000", "kernel.bin")
-            self._tftp_load("0x44000000", "initramfs.cpio.gz")
+            self._tftp_load("0x44000000", "initramfs.cpio")
             self._run_cmd('setenv bootargs "console=ttyAMA0,115200"')
             self.client.send_line("booti 0x40200000 0x44000000:${filesize} ${fdtcontroladdr}")
         elif arch == "x86_64":
             self._tftp_load("0x01000000", "kernel.bin")
-            self._tftp_load("0x04000000", "initramfs.cpio.gz")
+            self._tftp_load("0x04000000", "initramfs.cpio")
             self._run_cmd('setenv bootargs "console=ttyS0,115200"')
             self.client.send_line("zboot 0x01000000 - 0x04000000 ${filesize}")
         else:
             raise UBootError(f"Unsupported arch for U-Boot TFTP boot: '{arch}'")
 
         remaining = max(15.0, timeout - (time.monotonic() - started))
-        marker = self._wait_openwrt_ready(timeout=remaining)
+        marker = self._wait_openwrt_ready(TFTP_READY_PATTERNS, timeout=remaining)
         return UBootBootResult(
             boot_mode="tftp",
             arch=arch,
