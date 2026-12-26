@@ -70,7 +70,7 @@ Create the following layout:
 - `_bench_lib.py` and `bench-add`:
   - Move `resolve_openwrt_version()` from `bench-add` into `_bench_lib.py` and import it in both `bench-add` and `bench/lib/images.py`.
 - `.gitignore`:
-  - Ignore `/bench/images/`, `/bench/run/`, `/.secure_env/`, and `/docs/proposals/done/`.
+  - Ignore `/bench/images/`, `/bench/run/`, and `/.secure_env/`. Keep `docs/proposals/done/` tracked in Git per [AGENTS.md](AGENTS.md).
 
 ```mermaid
 flowchart TD
@@ -169,7 +169,7 @@ Execute this proposal using [agentic/WORKFLOW.md](agentic/WORKFLOW.md) under the
 - **Files to touch:** `_bench_lib.py`, `bench-add`, `.gitignore`, `bench/__init__.py`, `bench/lib/__init__.py`, `bench/lib/config.py`, `bench/config/qemu-x86_64.toml`, `bench/config/qemu-aarch64.toml`, `bench/config/default.toml`, `tests/unit/test_bench_config.py`.
 - **Approach:**
   1. Move `resolve_openwrt_version()` from `bench-add` into `_bench_lib.py` and import it in `bench-add`.
-  2. Add `/bench/images/`, `/bench/run/`, `/.secure_env/`, and `/docs/proposals/done/` to `.gitignore`.
+  2. Add `/bench/images/`, `/bench/run/`, and `/.secure_env/` to `.gitignore` (leave `docs/proposals/done/` tracked in Git per `AGENTS.md`).
   3. Create `bench/__init__.py` and `bench/lib/__init__.py` with path constants and a `sys.path` guard inserting `REPO_ROOT` when missing.
   4. Implement dataclasses, `resolve_config_path()`, and `load_bench_config()` in `bench/lib/config.py` using `tomllib`. Validate enum fields (`driver`, `arch`, `boot_mode`, `disk_fstype`, `kvm`, tunnel `direction`), IPv4 syntax for `ctrl_ip`/`ctrl_netmask` via `ipaddress.IPv4Address`, port ranges (`1..65535`), positive `ram_mb`/`cpus`, unique tunnel names, and non-empty host names.
   5. Create self-contained `bench/config/qemu-x86_64.toml`, `bench/config/qemu-aarch64.toml` (with `disk_fstype = "squashfs"`, `ssh_privkey = ".secure_env/ssh/id_ed25519"`, `ssh_pubkey = ".secure_env/ssh/id_ed25519.pub"`), and relative symlink `bench/config/default.toml -> qemu-x86_64.toml`.
@@ -311,4 +311,4 @@ None.
   - `warning` (#5): Added `bench/__init__.py` and `REPO_ROOT` `sys.path` guard in `bench/lib/__init__.py`.
   - `warning` (#6): Explicitly declared `high:security,public-interface` risk tier and `dependency` verification tier.
   - `note` (#7): Corrected `bench-add#L38-L47` anchor and documented `_bench_lib.fail()` `SystemExit(1)` semantics.
-  - `note` (#8): Included `/docs/proposals/done/` and `/.secure_env/` in `.gitignore` updates.
+  - `note` (#8): Included `/.secure_env/` in `.gitignore` updates; kept `docs/proposals/done/` tracked in Git per project override in `AGENTS.md`.
