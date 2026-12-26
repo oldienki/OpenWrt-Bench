@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 import tomllib
+import urllib.request
 from pathlib import Path
 
 BENCH_ROOT = Path(__file__).resolve().parent
@@ -406,6 +407,19 @@ def extract_archive(
     except BaseException:
         remove_tree_force(tmp_dir)
         raise
+
+
+def resolve_openwrt_version(branch_or_ver: str) -> str:
+    if not re.fullmatch(r"\d+\.\d+", branch_or_ver):
+        return branch_or_ver
+    url = "https://downloads.openwrt.org/releases/"
+    html = urllib.request.urlopen(url, timeout=30).read().decode("utf-8", errors="ignore")
+    matches = re.findall(rf"{re.escape(branch_or_ver)}\.\d+", html)
+    if not matches:
+        fail(f"Could not resolve latest release for OpenWrt branch '{branch_or_ver}'.")
+    resolved = sorted(set(matches), key=lambda s: [int(p) for p in s.split(".")])[-1]
+    print(f"Resolved OpenWrt branch '{branch_or_ver}' -> '{resolved}'")
+    return resolved
 
 
 def parse_sha256sums(content: str, pattern: str) -> tuple[str, str]:

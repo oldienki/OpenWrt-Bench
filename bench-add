@@ -30,22 +30,10 @@ from _bench_lib import (
     load_config,
     log,
     parse_sha256sums,
+    resolve_openwrt_version,
     run,
     target_slug,
 )
-
-
-def resolve_openwrt_version(branch_or_ver: str) -> str:
-    if not re.fullmatch(r"\d+\.\d+", branch_or_ver):
-        return branch_or_ver
-    url = "https://downloads.openwrt.org/releases/"
-    html = urllib.request.urlopen(url, timeout=30).read().decode("utf-8", errors="ignore")
-    matches = re.findall(rf"{re.escape(branch_or_ver)}\.\d+", html)
-    if not matches:
-        fail(f"Could not resolve latest release for OpenWrt branch '{branch_or_ver}'.")
-    resolved = sorted(set(matches), key=lambda s: [int(p) for p in s.split(".")])[-1]
-    print(f"Resolved OpenWrt branch '{branch_or_ver}' -> '{resolved}'")
-    return resolved
 
 
 def detect_kernel_version(rootfs_dir: Path, sdk_dir: Path) -> str:

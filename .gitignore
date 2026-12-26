@@ -9,6 +9,11 @@
 /env/
 /cmake/
 
+# Virtual bench runtime state, cached images, and local SSH keys
+/bench/images/
+/bench/run/
+/.secure_env/
+
 # Python bytecode
 __pycache__/
 *.py[cod]
