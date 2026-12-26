@@ -104,20 +104,29 @@ def remove_target(target_name: str, cfg: dict, purge_cache: bool, purge_unused_s
                 parse_env_exports(f).get("OPENWRT_TARGET_NAME")
                 for f in ENV_DIR.glob("*.sh")
             } if ENV_DIR.is_dir() else set()
-            same_subtarget_in_use = any(
-                targets.get(t, {}).get("openwrt_target") == spec.get("openwrt_target")
+            active_sdk_targets = {
+                targets.get(t, {}).get("openwrt_target")
                 for t in remaining_targets
-            )
-            if not same_subtarget_in_use:
-                for regex_key in ("sdk_regex", "rootfs_regex"):
-                    pat = spec.get(regex_key)
-                    if not pat:
-                        continue
-                    rx = re.compile(pat)
-                    for cached in CACHE_DIR.iterdir():
-                        if rx.search(cached.name.removesuffix(".part")):
-                            print(f"  Removing cached archive {cached}")
-                            remove_tree_force(cached)
+                if t in targets
+            }
+            active_rootfs_targets = {
+                targets.get(t, {}).get("rootfs_target") or targets.get(t, {}).get("openwrt_target")
+                for t in remaining_targets
+                if t in targets
+            }
+            spec_sdk_target = spec.get("openwrt_target")
+            spec_rootfs_target = spec.get("rootfs_target") or spec_sdk_target
+            purge_patterns: list[str] = []
+            if spec_sdk_target not in active_sdk_targets and spec.get("sdk_regex"):
+                purge_patterns.append(spec["sdk_regex"])
+            if spec_rootfs_target not in active_rootfs_targets and spec.get("rootfs_regex"):
+                purge_patterns.append(spec["rootfs_regex"])
+            for pat in purge_patterns:
+                rx = re.compile(pat)
+                for cached in CACHE_DIR.iterdir():
+                    if rx.search(cached.name.removesuffix(".part")):
+                        print(f"  Removing cached archive {cached}")
+                        remove_tree_force(cached)
 
     print(f"Target '{target_name}' removed.")
 

@@ -361,48 +361,59 @@ def add_target(cfg: dict, target_name: str, version_override: str | None, force:
 
     raw_version = version_override or spec.get("openwrt_version") or defaults.get("openwrt_version", "24.10")
     version = resolve_openwrt_version(raw_version)
-    slug = target_slug(spec["openwrt_target"])
+    sdk_target = spec["openwrt_target"]
+    rootfs_target = spec.get("rootfs_target") or sdk_target
+    sdk_slug = target_slug(sdk_target)
+    rootfs_slug = target_slug(rootfs_target)
 
     log(f"Adding Rust target '{spec['rust_target']}' via rustup...")
     run(["rustup", "target", "add", spec["rust_target"]])
 
-    sdk_dir = SDK_BASE_DIR / f"{version}-{slug}"
-    rootfs_dir = ROOTFS_BASE_DIR / f"{version}-{slug}"
+    sdk_dir = SDK_BASE_DIR / f"{version}-{sdk_slug}"
+    rootfs_dir = ROOTFS_BASE_DIR / f"{version}-{rootfs_slug}"
 
-    if force or not sdk_dir.is_dir() or not rootfs_dir.is_dir():
-        target_url = f"https://downloads.openwrt.org/releases/{version}/targets/{spec['openwrt_target']}"
-        log(f"Fetching release metadata from {target_url}...")
-        sums_text = urllib.request.urlopen(f"{target_url}/sha256sums", timeout=30).read().decode("utf-8")
+    need_sdk = force or not sdk_dir.is_dir()
+    need_rootfs = force or not rootfs_dir.is_dir()
+    sums_cache: dict[str, str] = {}
 
-        if force or not sdk_dir.is_dir():
-            sdk_sha, sdk_fname = parse_sha256sums(sums_text, spec["sdk_regex"])
-            sdk_archive = CACHE_DIR / sdk_fname
-            fetch_and_verify(f"{target_url}/{sdk_fname}", sdk_archive, sdk_sha, force=force)
-
-            log(f"Extracting shared SDK into {sdk_dir}...")
-            extract_archive(sdk_archive, sdk_dir, ["-x"], ["--strip-components=1"])
-        else:
-            print(f"Reusing existing shared SDK: {sdk_dir}")
-
-        if force or not rootfs_dir.is_dir():
-            rootfs_sha, rootfs_fname = parse_sha256sums(sums_text, spec["rootfs_regex"])
-            rootfs_archive = CACHE_DIR / rootfs_fname
-            fetch_and_verify(f"{target_url}/{rootfs_fname}", rootfs_archive, rootfs_sha, force=force)
-
-            log(f"Extracting shared rootfs into {rootfs_dir}...")
-            extract_archive(
-                rootfs_archive,
-                rootfs_dir,
-                ["-xz"],
-                ["--no-same-owner", "--exclude=./dev/*", "--exclude=dev/*"],
-                post_extract=lambda d: [
-                    (d / sub).mkdir(exist_ok=True) for sub in ("dev", "proc", "sys", "tmp", "work")
-                ],
+    def get_sha256sums(owrt_target: str) -> tuple[str, str]:
+        target_url = f"https://downloads.openwrt.org/releases/{version}/targets/{owrt_target}"
+        if owrt_target not in sums_cache:
+            log(f"Fetching release metadata from {target_url}...")
+            sums_cache[owrt_target] = (
+                urllib.request.urlopen(f"{target_url}/sha256sums", timeout=30).read().decode("utf-8")
             )
-        else:
-            print(f"Reusing existing shared rootfs: {rootfs_dir}")
+        return target_url, sums_cache[owrt_target]
+
+    if need_sdk:
+        sdk_url, sdk_sums = get_sha256sums(sdk_target)
+        sdk_sha, sdk_fname = parse_sha256sums(sdk_sums, spec["sdk_regex"])
+        sdk_archive = CACHE_DIR / sdk_fname
+        fetch_and_verify(f"{sdk_url}/{sdk_fname}", sdk_archive, sdk_sha, force=force)
+
+        log(f"Extracting shared SDK into {sdk_dir}...")
+        extract_archive(sdk_archive, sdk_dir, ["-x"], ["--strip-components=1"])
     else:
-        print(f"Reusing existing shared SDK and rootfs ({version}-{slug})")
+        print(f"Reusing existing shared SDK: {sdk_dir}")
+
+    if need_rootfs:
+        rootfs_url, rootfs_sums = get_sha256sums(rootfs_target)
+        rootfs_sha, rootfs_fname = parse_sha256sums(rootfs_sums, spec["rootfs_regex"])
+        rootfs_archive = CACHE_DIR / rootfs_fname
+        fetch_and_verify(f"{rootfs_url}/{rootfs_fname}", rootfs_archive, rootfs_sha, force=force)
+
+        log(f"Extracting shared rootfs into {rootfs_dir}...")
+        extract_archive(
+            rootfs_archive,
+            rootfs_dir,
+            ["-xz"],
+            ["--no-same-owner", "--exclude=./dev/*", "--exclude=dev/*"],
+            post_extract=lambda d: [
+                (d / sub).mkdir(exist_ok=True) for sub in ("dev", "proc", "sys", "tmp", "work")
+            ],
+        )
+    else:
+        print(f"Reusing existing shared rootfs: {rootfs_dir}")
 
     staging_dir = next((sdk_dir / "staging_dir").glob(f"target-{spec['staging_arch']}_*"), None)
     toolchain_dir = next((sdk_dir / "staging_dir").glob(f"toolchain-{spec['staging_arch']}_*"), None)
