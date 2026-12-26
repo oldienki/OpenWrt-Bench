@@ -1,0 +1,43 @@
+[bench]
+name = "qemu-x86_64-custom-kernel"
+
+[router]
+driver = "qemu-docker"
+arch = "x86_64"
+target = "x86_64"
+openwrt_version = "24.10"
+boot_mode = "tftp"
+disk_fstype = "squashfs"
+ram_mb = 512
+cpus = 2
+kvm = "auto"
+control_lan = true
+ctrl_ip = "10.99.0.2"
+ctrl_netmask = "255.255.255.0"
+
+[kernel]
+source = "build"
+version = "auto"
+localversion = ""
+kconfig_fragments = ["kconfig/openwrt-bench.fragment"]
+kconfig_options = ["CONFIG_DUMMY=m"]
+
+[overlay]
+ssh_privkey = ".secure_env/ssh/id_ed25519"
+ssh_pubkey = ".secure_env/ssh/id_ed25519.pub"
+extra_dirs = ["bench/overlays/default"]
+extra_kmods = []
+autoload_kmods = ["dummy"]
+
+[topology]
+wan_internet = true
+wan_netem = ""
+subnet_index = 2
+lan_hosts = ["lan1", "lan2"]
+wan_hosts = ["wan1"]
+
+[[tunnels]]
+name = "telemetry"
+direction = "local"
+local_port = 9100
+remote_port = 9100

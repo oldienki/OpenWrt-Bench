@@ -27,6 +27,7 @@ class TestBenchConfig(unittest.TestCase):
         cfg_default = load_bench_config()
         self.assertEqual(cfg_default.name, "qemu-x86_64")
         self.assertEqual(cfg_default.router.arch, "x86_64")
+        self.assertEqual(cfg_default.router.target, "x86_64")
         self.assertEqual(cfg_default.router.disk_fstype, "squashfs")
         self.assertTrue(cfg_default.router.control_lan)
         self.assertEqual(cfg_default.router.ctrl_ip, "10.99.0.2")
@@ -34,12 +35,24 @@ class TestBenchConfig(unittest.TestCase):
         self.assertEqual(cfg_default.overlay.ssh_privkey, SECURE_SSH_DIR / "id_ed25519")
         self.assertEqual(cfg_default.overlay.ssh_pubkey, SECURE_SSH_DIR / "id_ed25519.pub")
         self.assertEqual(cfg_default.topology.subnet_index, 0)
+        self.assertEqual(cfg_default.kernel.source, "release")
 
         cfg_arm = load_bench_config("qemu-aarch64")
         self.assertEqual(cfg_arm.name, "qemu-aarch64")
         self.assertEqual(cfg_arm.router.arch, "aarch64")
+        self.assertEqual(cfg_arm.router.target, "armsr_armv8")
         self.assertEqual(cfg_arm.router.disk_fstype, "squashfs")
         self.assertEqual(cfg_arm.topology.subnet_index, 1)
+        self.assertEqual(cfg_arm.kernel.source, "release")
+
+        cfg_custom = load_bench_config("qemu-x86_64-custom-kernel")
+        self.assertEqual(cfg_custom.router.target, "x86_64")
+        self.assertEqual(cfg_custom.kernel.source, "build")
+        self.assertEqual(cfg_custom.kernel.version, "auto")
+        self.assertEqual(cfg_custom.kernel.localversion, "")
+        self.assertIn("CONFIG_DUMMY=m", cfg_custom.kernel.kconfig_options)
+        self.assertEqual(cfg_custom.overlay.autoload_kmods, ("dummy",))
+        self.assertEqual(cfg_custom.topology.subnet_index, 2)
 
         explicit_path = str(BENCH_CONFIG_DIR / "qemu-aarch64.toml")
         cfg_explicit = load_bench_config(explicit_path)
@@ -172,11 +185,81 @@ wan_hosts = ["wan1"]
             with self.assertRaises(ConfigError):
                 load_bench_config(str(bad_subnet))
 
+    def test_kernel_config_edge_and_negative_cases(self) -> None:
+        """Validates [kernel] path/build options, '# CONFIG_... is not set', and rejects invalid entries."""
+        from bench.lib.config import ConfigError, load_bench_config
+
+        base = """
+[bench]
+name = "ktest"
+
+[router]
+driver = "qemu-docker"
+arch = "x86_64"
+openwrt_version = "24.10"
+boot_mode = "tftp"
+disk_fstype = "squashfs"
+ram_mb = 512
+cpus = 2
+kvm = "auto"
+control_lan = true
+
+[overlay]
+ssh_pubkey = ""
+ssh_privkey = ""
+extra_dirs = []
+extra_kmods = []
+{overlay_extra}
+
+[topology]
+wan_internet = true
+wan_netem = ""
+lan_hosts = []
+wan_hosts = []
+
+{kernel_block}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            # Valid path + inline '# CONFIG_... is not set'
+            p_ok = Path(tmp) / "ok.toml"
+            p_ok.write_text(
+                base.format(
+                    overlay_extra='autoload_kmods = ["dummy", "wireguard_test"]',
+                    kernel_block=(
+                        '[kernel]\nsource = "path"\nimage = "bench/images/custom.bin"\n'
+                        'modules_dir = "bench/images/mods"\n'
+                        'kconfig_options = ["CONFIG_BPF_SYSCALL=y", "# CONFIG_DEBUG_INFO is not set"]\n'
+                    ),
+                ),
+                encoding="utf-8",
+            )
+            cfg_ok = load_bench_config(str(p_ok))
+            self.assertEqual(cfg_ok.kernel.source, "path")
+            self.assertIsNotNone(cfg_ok.kernel.image)
+            self.assertIsNotNone(cfg_ok.kernel.modules_dir)
+            self.assertEqual(cfg_ok.overlay.autoload_kmods, ("dummy", "wireguard_test"))
+
+            # Invalid cases
+            bad_specs = [
+                ("", '[kernel]\nsource = "ftp"\n'),
+                ("", '[kernel]\nsource = "path"\n'),  # missing image
+                ("", '[kernel]\nsource = "build"\nkconfig_options = ["CONFIG_FOO=y; rm -rf /"]\n'),
+                ("", '[kernel]\nsource = "build"\nlocalversion = "bad space"\n'),
+                ('autoload_kmods = ["../evil"]', ""),
+            ]
+            for idx, (ovl_extra, k_blk) in enumerate(bad_specs):
+                p_bad = Path(tmp) / f"bad_k_{idx}.toml"
+                p_bad.write_text(base.format(overlay_extra=ovl_extra, kernel_block=k_blk), encoding="utf-8")
+                with self.subTest(bad_idx=idx):
+                    with self.assertRaises(ConfigError):
+                        load_bench_config(str(p_bad))
+
     def test_shared_resolve_openwrt_version_in_bench_lib(self) -> None:
-        """resolve_openwrt_version() is exported from _bench_lib and returns exact versions unchanged."""
+        """resolve_openwrt_version() and prepare_kernel_source() are exported from _bench_lib."""
         import _bench_lib
 
         self.assertEqual(_bench_lib.resolve_openwrt_version("24.10.8"), "24.10.8")
+        self.assertTrue(callable(_bench_lib.prepare_kernel_source))
 
 
 if __name__ == "__main__":

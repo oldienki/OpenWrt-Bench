@@ -422,6 +422,36 @@ def resolve_openwrt_version(branch_or_ver: str) -> str:
     return resolved
 
 
+def prepare_kernel_source(
+    kernel_ver: str,
+    *,
+    src_base_dir: Path = SRC_BASE_DIR,
+    cache_dir: Path = CACHE_DIR,
+) -> Path:
+    """Download, verify, and atomically extract upstream Linux kernel sources."""
+    src_dir = src_base_dir / f"linux-{kernel_ver}"
+    if (src_dir / "Makefile").is_file():
+        print(f"Using existing kernel source: {src_dir}")
+        return src_dir
+
+    major = kernel_ver.split(".")[0]
+    tarball = f"linux-{kernel_ver}.tar.xz"
+    cdn_base = f"https://cdn.kernel.org/pub/linux/kernel/v{major}.x"
+    sums_text = urllib.request.urlopen(f"{cdn_base}/sha256sums.asc", timeout=30).read().decode("utf-8")
+    expected_sha, _ = parse_sha256sums(sums_text, rf"^{re.escape(tarball)}$")
+
+    archive_path = cache_dir / tarball
+    kernel_urls = [
+        f"{cdn_base}/{tarball}",
+        f"https://sources.openwrt.org/{tarball}",
+    ]
+    fetch_and_verify(kernel_urls, archive_path, expected_sha)
+
+    log(f"Extracting Linux {kernel_ver} source into {src_dir}...")
+    extract_archive(archive_path, src_dir, ["-xJ"], ["--strip-components=1"])
+    return src_dir
+
+
 def parse_sha256sums(content: str, pattern: str) -> tuple[str, str]:
     rx = re.compile(pattern)
     available: list[str] = []

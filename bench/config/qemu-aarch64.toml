@@ -4,6 +4,7 @@ name = "qemu-aarch64"
 [router]
 driver = "qemu-docker"
 arch = "aarch64"
+target = "armsr_armv8"
 openwrt_version = "24.10"
 boot_mode = "tftp"
 disk_fstype = "squashfs"

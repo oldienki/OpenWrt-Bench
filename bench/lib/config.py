@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -16,6 +17,7 @@ BootMode = Literal["tftp", "disk"]
 DiskFsType = Literal["squashfs", "ext4"]
 KvmMode = Literal["auto", "on", "off"]
 TunnelDirection = Literal["local", "remote"]
+KernelSource = Literal["release", "build", "path"]
 
 _VALID_DRIVERS = ("qemu-docker", "physical")
 _VALID_ARCHES = ("x86_64", "aarch64")
@@ -23,6 +25,14 @@ _VALID_BOOT_MODES = ("tftp", "disk")
 _VALID_DISK_FSTYPES = ("squashfs", "ext4")
 _VALID_KVM_MODES = ("auto", "on", "off")
 _VALID_TUNNEL_DIRECTIONS = ("local", "remote")
+_VALID_KERNEL_SOURCES = ("release", "build", "path")
+
+DEFAULT_BENCH_KCONFIG_FRAGMENT = REPO_ROOT / "kconfig/openwrt-bench.fragment"
+_KCONFIG_OPT_RE = re.compile(
+    r'^(?:CONFIG_[A-Z0-9_]+=(?:y|m|n|"[^"\n]*"|[0-9]+|0x[0-9a-fA-F]+)|# CONFIG_[A-Z0-9_]+ is not set)$'
+)
+_KMOD_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_LOCALVERSION_RE = re.compile(r"^[A-Za-z0-9._-]*$")
 
 
 class ConfigError(ValueError):
@@ -42,6 +52,7 @@ class RouterConfig:
     control_lan: bool
     ctrl_ip: str = "10.99.0.2"
     ctrl_netmask: str = "255.255.255.0"
+    target: str | None = None
 
 
 @dataclass(frozen=True)
@@ -50,6 +61,18 @@ class OverlayConfig:
     ssh_privkey: Path | None
     extra_dirs: tuple[Path, ...]
     extra_kmods: tuple[Path, ...]
+    autoload_kmods: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class KernelConfig:
+    source: KernelSource = "release"
+    version: str = "auto"
+    localversion: str = ""
+    kconfig_fragments: tuple[Path, ...] = (DEFAULT_BENCH_KCONFIG_FRAGMENT,)
+    kconfig_options: tuple[str, ...] = ()
+    image: Path | None = None
+    modules_dir: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -77,6 +100,7 @@ class BenchConfig:
     overlay: OverlayConfig
     topology: TopologyConfig
     tunnels: tuple[TunnelConfig, ...]
+    kernel: KernelConfig = field(default_factory=KernelConfig)
 
 
 def resolve_config_path(
@@ -204,6 +228,11 @@ def load_bench_config(
     if not isinstance(ctrl_ip_raw, str) or not isinstance(ctrl_mask_raw, str):
         raise ConfigError("[router].ctrl_ip and [router].ctrl_netmask must be strings.")
 
+    target_raw = router_tbl.get("target", "")
+    if not isinstance(target_raw, str):
+        raise ConfigError("[router].target must be a string.")
+    target_name = target_raw.strip() or None
+
     router = RouterConfig(
         driver=_require_enum(router_tbl, "driver", "router", _VALID_DRIVERS),
         arch=_require_enum(router_tbl, "arch", "router", _VALID_ARCHES),
@@ -216,14 +245,64 @@ def load_bench_config(
         control_lan=_require_bool(router_tbl, "control_lan", "router"),
         ctrl_ip=_require_ipv4(ctrl_ip_raw, "[router].ctrl_ip"),
         ctrl_netmask=_require_ipv4(ctrl_mask_raw, "[router].ctrl_netmask"),
+        target=target_name,
     )
+
+    autoload_kmods = _str_list(overlay_tbl, "autoload_kmods", "overlay")
+    for mod_name in autoload_kmods:
+        if not _KMOD_NAME_RE.match(mod_name):
+            raise ConfigError(f"[overlay].autoload_kmods entry '{mod_name}' contains invalid characters.")
 
     overlay = OverlayConfig(
         ssh_pubkey=_optional_path(overlay_tbl, "ssh_pubkey", "overlay"),
         ssh_privkey=_optional_path(overlay_tbl, "ssh_privkey", "overlay"),
         extra_dirs=_path_list(overlay_tbl, "extra_dirs", "overlay"),
         extra_kmods=_path_list(overlay_tbl, "extra_kmods", "overlay"),
+        autoload_kmods=autoload_kmods,
     )
+
+    raw_kernel = data.get("kernel")
+    if raw_kernel is None:
+        kernel = KernelConfig()
+    else:
+        if not isinstance(raw_kernel, dict):
+            raise ConfigError("Invalid table [kernel].")
+        k_source: KernelSource = _require_enum(
+            {"source": raw_kernel.get("source", "release")},
+            "source",
+            "kernel",
+            _VALID_KERNEL_SOURCES,
+        )
+        k_version = _require_str({"version": raw_kernel.get("version", "auto")}, "version", "kernel")
+        k_localver = _require_str(
+            {"localversion": raw_kernel.get("localversion", "")},
+            "localversion",
+            "kernel",
+            allow_empty=True,
+        )
+        if not _LOCALVERSION_RE.match(k_localver):
+            raise ConfigError(f"[kernel].localversion='{k_localver}' contains invalid characters.")
+        if "kconfig_fragments" in raw_kernel:
+            k_fragments = _path_list(raw_kernel, "kconfig_fragments", "kernel")
+        else:
+            k_fragments = (DEFAULT_BENCH_KCONFIG_FRAGMENT,)
+        k_options = _str_list(raw_kernel, "kconfig_options", "kernel")
+        for opt in k_options:
+            if not _KCONFIG_OPT_RE.match(opt):
+                raise ConfigError(f"[kernel].kconfig_options entry '{opt}' is not a valid Kconfig assignment.")
+        k_image = _optional_path(raw_kernel, "image", "kernel")
+        k_modules_dir = _optional_path(raw_kernel, "modules_dir", "kernel")
+        if k_source == "path" and k_image is None:
+            raise ConfigError("[kernel].image is required when [kernel].source = 'path'.")
+        kernel = KernelConfig(
+            source=k_source,
+            version=k_version,
+            localversion=k_localver,
+            kconfig_fragments=k_fragments,
+            kconfig_options=k_options,
+            image=k_image,
+            modules_dir=k_modules_dir,
+        )
 
     subnet_index = _require_int(
         {"subnet_index": topology_tbl.get("subnet_index", 0)},
@@ -271,4 +350,5 @@ def load_bench_config(
         overlay=overlay,
         topology=topology,
         tunnels=tuple(tunnels),
+        kernel=kernel,
     )

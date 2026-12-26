@@ -30,6 +30,7 @@ from _bench_lib import (
     load_config,
     log,
     parse_sha256sums,
+    prepare_kernel_source,
     resolve_openwrt_version,
     run,
     target_slug,
@@ -56,30 +57,6 @@ def detect_kernel_version(rootfs_dir: Path, sdk_dir: Path) -> str:
 
     fail("Could not detect Linux kernel version from rootfs or SDK.")
     raise AssertionError
-
-
-def prepare_kernel_source(kernel_ver: str) -> Path:
-    src_dir = SRC_BASE_DIR / f"linux-{kernel_ver}"
-    if (src_dir / "Makefile").is_file():
-        print(f"Using existing kernel source: {src_dir}")
-        return src_dir
-
-    major = kernel_ver.split(".")[0]
-    tarball = f"linux-{kernel_ver}.tar.xz"
-    cdn_base = f"https://cdn.kernel.org/pub/linux/kernel/v{major}.x"
-    sums_text = urllib.request.urlopen(f"{cdn_base}/sha256sums.asc", timeout=30).read().decode("utf-8")
-    expected_sha, _ = parse_sha256sums(sums_text, rf"^{re.escape(tarball)}$")
-
-    archive_path = CACHE_DIR / tarball
-    kernel_urls = [
-        f"{cdn_base}/{tarball}",
-        f"https://sources.openwrt.org/{tarball}",
-    ]
-    fetch_and_verify(kernel_urls, archive_path, expected_sha)
-
-    log(f"Extracting Linux {kernel_ver} source into {src_dir}...")
-    extract_archive(archive_path, src_dir, ["-xJ"], ["--strip-components=1"])
-    return src_dir
 
 
 def ensure_kernel(
