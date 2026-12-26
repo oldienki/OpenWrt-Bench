@@ -115,6 +115,7 @@ class TestBenchOverlay(unittest.TestCase):
         self.assertIn("etc/bench-ctrl.env", listing)
         self.assertIn("etc/uci-defaults/99-bench", listing)
         self.assertIn("etc/init.d/bench-agent", listing)
+        self.assertIn("etc/rc.d/S99bench-agent -> ../init.d/bench-agent", listing)
         self.assertIn("lib/modules/bench-extra/dummy.ko", listing)
         # Verify permissions and uid/gid=0 (root/root)
         for line in listing.splitlines():

@@ -33,11 +33,13 @@ class TestBenchConfig(unittest.TestCase):
         self.assertEqual(cfg_default.router.ctrl_netmask, "255.255.255.0")
         self.assertEqual(cfg_default.overlay.ssh_privkey, SECURE_SSH_DIR / "id_ed25519")
         self.assertEqual(cfg_default.overlay.ssh_pubkey, SECURE_SSH_DIR / "id_ed25519.pub")
+        self.assertEqual(cfg_default.topology.subnet_index, 0)
 
         cfg_arm = load_bench_config("qemu-aarch64")
         self.assertEqual(cfg_arm.name, "qemu-aarch64")
         self.assertEqual(cfg_arm.router.arch, "aarch64")
         self.assertEqual(cfg_arm.router.disk_fstype, "squashfs")
+        self.assertEqual(cfg_arm.topology.subnet_index, 1)
 
         explicit_path = str(BENCH_CONFIG_DIR / "qemu-aarch64.toml")
         cfg_explicit = load_bench_config(explicit_path)
@@ -155,6 +157,20 @@ wan_hosts = ["wan1"]
                 with self.subTest(case=idx, params=params):
                     with self.assertRaises(ConfigError):
                         load_bench_config(str(p))
+
+            bad_subnet = Path(tmp) / "bad_subnet.toml"
+            bad_subnet.write_text(
+                base.format(
+                    arch="x86_64",
+                    boot_mode="tftp",
+                    disk_fstype="squashfs",
+                    ctrl_ip="10.99.0.2",
+                    tunnels="",
+                ).replace('wan_netem = ""', 'wan_netem = ""\nsubnet_index = 25'),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError):
+                load_bench_config(str(bad_subnet))
 
     def test_shared_resolve_openwrt_version_in_bench_lib(self) -> None:
         """resolve_openwrt_version() is exported from _bench_lib and returns exact versions unchanged."""

@@ -7,6 +7,9 @@ USE_PROCD=1
 start_service() {
     logger -t bench-agent "bench-agent: ready"
     if [ -w /dev/kmsg ]; then
-        echo "bench-agent: ready" > /dev/kmsg 2>/dev/null || true
+        echo "<5>bench-agent: ready" > /dev/kmsg 2>/dev/null || true
+    fi
+    if [ -w /dev/console ]; then
+        echo "bench-agent: ready" > /dev/console 2>/dev/null || true
     fi
 }

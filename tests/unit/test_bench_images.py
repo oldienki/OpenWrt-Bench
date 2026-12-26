@@ -134,7 +134,7 @@ class TestBenchImages(unittest.TestCase):
             "https://downloads.openwrt.org/releases/24.10.8/targets/x86/64/sha256sums": (
                 "111 *openwrt-24.10.8-x86-64-generic-kernel.bin\n"
                 "222 *openwrt-24.10.8-x86-64-rootfs.tar.gz\n"
-                "333 *openwrt-24.10.8-x86-64-generic-squashfs-combined.img.gz\n"
+                "333 *openwrt-24.10.8-x86-64-generic-squashfs-combined-efi.img.gz\n"
             ),
             "https://downloads.openwrt.org/releases/24.10.8/targets/armsr/armv8/sha256sums": (
                 "444 *openwrt-24.10.8-armsr-armv8-generic-kernel.bin\n"

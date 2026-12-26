@@ -23,6 +23,7 @@ extra_kmods = []
 [topology]
 wan_internet = true
 wan_netem = ""
+subnet_index = 0
 lan_hosts = ["lan1", "lan2"]
 wan_hosts = ["wan1"]
 

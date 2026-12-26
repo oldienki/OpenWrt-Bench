@@ -58,8 +58,8 @@ ARCH_SPECS: dict[str, ArchArtifactSpec] = {
         rootfs_cpio_regex=None,
         rootfs_tar_regex=r"openwrt-.*-x86-64-rootfs\.tar\.gz$",
         disk_regex_by_fstype={
-            "squashfs": r"openwrt-.*-x86-64-generic-squashfs-combined\.img\.gz$",
-            "ext4": r"openwrt-.*-x86-64-generic-ext4-combined\.img\.gz$",
+            "squashfs": r"openwrt-.*-x86-64-generic-squashfs-combined-efi\.img\.gz$",
+            "ext4": r"openwrt-.*-x86-64-generic-ext4-combined-efi\.img\.gz$",
         },
     ),
     "aarch64": ArchArtifactSpec(

@@ -58,6 +58,7 @@ class TopologyConfig:
     wan_netem: str
     lan_hosts: tuple[str, ...]
     wan_hosts: tuple[str, ...]
+    subnet_index: int = 0
 
 
 @dataclass(frozen=True)
@@ -224,11 +225,20 @@ def load_bench_config(
         extra_kmods=_path_list(overlay_tbl, "extra_kmods", "overlay"),
     )
 
+    subnet_index = _require_int(
+        {"subnet_index": topology_tbl.get("subnet_index", 0)},
+        "subnet_index",
+        "topology",
+        min_val=0,
+        max_val=20,
+    )
+
     topology = TopologyConfig(
         wan_internet=_require_bool(topology_tbl, "wan_internet", "topology"),
         wan_netem=_require_str(topology_tbl, "wan_netem", "topology", allow_empty=True),
         lan_hosts=_str_list(topology_tbl, "lan_hosts", "topology"),
         wan_hosts=_str_list(topology_tbl, "wan_hosts", "topology"),
+        subnet_index=subnet_index,
     )
 
     raw_tunnels = data.get("tunnels", [])
