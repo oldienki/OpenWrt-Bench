@@ -13,12 +13,19 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from bench.lib import BENCH_RUN_DIR  # noqa: E402
+from bench.lib import BENCH_IMAGES_DIR, BENCH_RUN_DIR  # noqa: E402
 from bench.lib.compose import ComposeLayout, compute_layout  # noqa: E402
 from bench.lib.config import BenchConfig, ConfigError, load_bench_config  # noqa: E402
 from bench.lib.drivers import create_driver  # noqa: E402
 from bench.lib.drivers.base import BoardDriver  # noqa: E402
 from bench.lib.images import BenchArtifacts, ensure_bench_artifacts  # noqa: E402
+from bench.lib.kernel import (  # noqa: E402
+    BENCH_KERNELS_DIR,
+    compute_kernel_config_digest,
+    detect_rootfs_kernel_version,
+    resolve_bench_kernel,
+    resolve_target_toolchain,
+)
 from bench.lib.tunnel import SshTunnelProvider, TunnelStatus  # noqa: E402
 from bench.lib.uart_mux import UartMuxClient, attach_interactive_console  # noqa: E402
 from bench.lib.uboot import UBootController, UBootError  # noqa: E402
@@ -114,7 +121,7 @@ def _maybe_start_tunnels(
 def _cmd_up(args: argparse.Namespace, cfg: BenchConfig, run_dir: Path) -> int:
     boot_mode = args.boot or cfg.router.boot_mode
     print(f"==> Ensuring OpenWrt bench artifacts for '{cfg.name}' ({cfg.router.arch})...")
-    artifacts = ensure_bench_artifacts(cfg, force=args.force_images)
+    artifacts = ensure_bench_artifacts(cfg, force=args.force_images, force_kernel=args.force_kernel)
     driver = create_driver(cfg, run_dir, artifacts)
     layout = compute_layout(cfg)
     tunnels = SshTunnelProvider(cfg, driver, run_dir)
@@ -189,7 +196,7 @@ def _cmd_status(cfg: BenchConfig, run_dir: Path, driver: BoardDriver, tunnels: S
 def _cmd_reboot(args: argparse.Namespace, cfg: BenchConfig, run_dir: Path) -> int:
     boot_mode = args.boot or cfg.router.boot_mode
     if boot_mode == "tftp":
-        artifacts = ensure_bench_artifacts(cfg, force=False)
+        artifacts = ensure_bench_artifacts(cfg, force=False, force_kernel=args.force_kernel)
     else:
         artifacts = _placeholder_artifacts(cfg)
     driver = create_driver(cfg, run_dir, artifacts)
@@ -308,6 +315,100 @@ def _cmd_wan(args: argparse.Namespace, cfg: BenchConfig) -> int:
     return 2
 
 
+def _find_cached_base_initramfs(cfg: BenchConfig) -> Path | None:
+    arch = cfg.router.arch
+    ver = cfg.router.openwrt_version
+    exact = BENCH_IMAGES_DIR / f"{ver}-{arch}/base-rootfs.cpio.gz"
+    if exact.is_file():
+        return exact
+    matches = sorted(BENCH_IMAGES_DIR.glob(f"{ver}.*-{arch}/base-rootfs.cpio.gz"))
+    return matches[-1] if matches else None
+
+
+def _cmd_kernel(args: argparse.Namespace, cfg: BenchConfig) -> int:
+    action = args.kernel_action
+    if action == "info":
+        print(f"Profile      : {cfg.name}")
+        print(f"Target       : {cfg.router.target or '(none)'} ({cfg.router.arch})")
+        print(f"Source       : {cfg.kernel.source}")
+        print(f"Version      : {cfg.kernel.version}")
+        if cfg.kernel.localversion:
+            print(f"Localversion : {cfg.kernel.localversion}")
+        if cfg.kernel.source == "build":
+            print(f"Fragments    : {', '.join(str(p) for p in cfg.kernel.kconfig_fragments) or '(none)'}")
+            print(f"Options      : {', '.join(cfg.kernel.kconfig_options) or '(none)'}")
+            cached_base = _find_cached_base_initramfs(cfg)
+            kver = cfg.kernel.version
+            if kver == "auto" and cached_base is not None:
+                kver = detect_rootfs_kernel_version(cached_base)
+            try:
+                tc = resolve_target_toolchain(cfg)
+                sha8 = compute_kernel_config_digest(
+                    cfg.kernel.kconfig_fragments,
+                    cfg.kernel.kconfig_options,
+                    cfg.kernel.localversion,
+                )
+                print(f"Toolchain    : {tc.cross_prefix or 'native gcc'} ({tc.linux_arch}, {tc.kernel_image_name})")
+                if kver != "auto":
+                    out_dir = BENCH_KERNELS_DIR / f"{kver}-{tc.linux_arch}-{sha8}"
+                    kimg = out_dir / "kernel.bin"
+                    state = "cached" if kimg.is_file() else "not built"
+                    print(f"Kernel Image : {kimg} ({state})")
+            except (FileNotFoundError, ValueError) as exc:
+                print(f"Toolchain    : unavailable ({exc})")
+        elif cfg.kernel.source == "path":
+            print(f"Kernel Image : {cfg.kernel.image}")
+            print(f"Modules Dir  : {cfg.kernel.modules_dir or '(none)'}")
+        print(f"Autoload     : {', '.join(cfg.overlay.autoload_kmods) or '(none)'}")
+        return 0
+
+    if action == "build":
+        if cfg.kernel.source == "build" and cfg.kernel.version != "auto":
+            resolved = resolve_bench_kernel(
+                cfg,
+                base_initramfs=None,
+                release_kernel_image=Path(),
+                force=args.force,
+            )
+            print(f"==> Kernel ready: {resolved.kernel_image} (release={resolved.kernel_release})")
+            if resolved.modules_dir:
+                print(f"==> Modules dir : {resolved.modules_dir}")
+            return 0
+        if cfg.kernel.source == "path":
+            resolved = resolve_bench_kernel(
+                cfg,
+                base_initramfs=None,
+                release_kernel_image=Path(),
+                force=args.force,
+            )
+            print(f"==> Kernel path verified: {resolved.kernel_image} (release={resolved.kernel_release or 'unknown'})")
+            return 0
+        if cfg.kernel.source == "build":
+            cached_base = _find_cached_base_initramfs(cfg)
+            if cached_base is not None:
+                resolved = resolve_bench_kernel(
+                    cfg,
+                    base_initramfs=cached_base,
+                    release_kernel_image=Path(),
+                    force=args.force,
+                )
+                print(f"==> Kernel ready: {resolved.kernel_image} (release={resolved.kernel_release})")
+                if resolved.modules_dir:
+                    print(f"==> Modules dir : {resolved.modules_dir}")
+                return 0
+        artifacts = ensure_bench_artifacts(
+            cfg,
+            force=(args.force and cfg.kernel.source == "release"),
+            force_kernel=args.force,
+        )
+        print(f"==> Kernel ready: {artifacts.kernel_image} (release={artifacts.kernel_release or 'release'})")
+        if artifacts.modules_dir:
+            print(f"==> Modules dir : {artifacts.modules_dir}")
+        return 0
+
+    return 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bench-ctl",
@@ -325,6 +426,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--boot", choices=("tftp", "disk"), default=None, help="Override boot mode (default from config).")
     p_up.add_argument("--no-tunnels", action="store_true", help="Do not start SSH ControlMaster or port forwards.")
     p_up.add_argument("--force-images", action="store_true", help="Re-download OpenWrt base images.")
+    p_up.add_argument("--force-kernel", action="store_true", help="Force rebuild of custom kernel when source='build'.")
 
     sub.add_parser("down", help="Stop SSH tunnels, UART mux, and Docker topology cleanly.")
     sub.add_parser("status", help="Show bench profile, container, UART mux, and tunnel status.")
@@ -332,6 +434,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_reboot = sub.add_parser("reboot", help="Reset the router and reboot via U-Boot (rebuilds TFTP overlay).")
     p_reboot.add_argument("--boot", choices=("tftp", "disk"), default=None, help="Override boot mode.")
     p_reboot.add_argument("--no-tunnels", action="store_true", help="Do not restart SSH tunnels after reboot.")
+    p_reboot.add_argument("--force-kernel", action="store_true", help="Force rebuild of custom kernel before reboot.")
+
+    p_kern = sub.add_parser("kernel", help="Inspect or build the configured bench kernel.")
+    p_kern.add_argument("kernel_action", nargs="?", choices=("info", "build"), default="info")
+    p_kern.add_argument("--force", action="store_true", help="Force rebuild even when cached kernel exists.")
 
     sub.add_parser("console", help="Attach interactively to the router UART console (Ctrl-] to detach).")
 
@@ -374,6 +481,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_reboot(args, cfg, run_dir)
         if args.command == "wan":
             return _cmd_wan(args, cfg)
+        if args.command == "kernel":
+            return _cmd_kernel(args, cfg)
 
         driver = create_driver(cfg, run_dir, _placeholder_artifacts(cfg))
         tunnels = SshTunnelProvider(cfg, driver, run_dir)

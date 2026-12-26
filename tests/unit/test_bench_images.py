@@ -208,6 +208,36 @@ class TestBenchImages(unittest.TestCase):
         self.assertEqual(art.disk_fstype, "ext4")
         self.assertEqual(art.disk_image.read_bytes(), b"EXISTING_EXT4")
 
+        # source='path' skips release kernel download and returns custom image + modules_dir
+        from bench.lib.config import BenchConfig, KernelConfig, OverlayConfig, RouterConfig, TopologyConfig
+
+        custom_img = self.root / "custom_kernel.bin"
+        custom_img.write_bytes(b"CUSTOM_KERNEL")
+        custom_mods = self.root / "custom_mods"
+        (custom_mods / "lib/modules/6.6.144").mkdir(parents=True)
+        (arch_dir / "kernel.bin").unlink()
+
+        cfg_path = BenchConfig(
+            name="custom-path",
+            source_path=self.root / "p.toml",
+            router=RouterConfig("qemu-docker", "x86_64", "24.10.8", "tftp", "ext4", 512, 2, "auto", True),
+            overlay=OverlayConfig(None, None, (), ()),
+            topology=TopologyConfig(True, "", (), ()),
+            tunnels=(),
+            kernel=KernelConfig(source="path", image=custom_img, modules_dir=custom_mods),
+        )
+        with mock.patch.object(images.urllib.request, "urlopen") as mock_open2:
+            art_custom = images.ensure_bench_artifacts(
+                cfg_path,
+                force=False,
+                images_dir=images_dir,
+                cache_dir=cache_dir,
+            )
+        mock_open2.assert_not_called()
+        self.assertEqual(art_custom.kernel_image, custom_img)
+        self.assertEqual(art_custom.modules_dir, custom_mods)
+        self.assertEqual(art_custom.kernel_release, "6.6.144")
+
     def test_negative_cases_corrupt_tar_and_missing_sha256_entry(self) -> None:
         """Corrupted tar.gz fails without leaving .tmp files; missing sha256sums regex exits via SystemExit(1)."""
         from bench.lib import images

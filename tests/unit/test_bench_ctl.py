@@ -169,6 +169,26 @@ class TestBenchCtl(unittest.TestCase):
                 self.assertEqual(ctl.main(["-c", "qemu-x86_64", "down"]), 0)
                 self.assertEqual(order, ["tunnels.stop", "driver.stop"])
 
+                # 10. kernel info & kernel build
+                self.assertEqual(ctl.main(["-c", "qemu-x86_64-custom-kernel", "kernel", "info"]), 0)
+                self.assertIn("Source       : build", out.getvalue())
+                from bench.lib.kernel import ResolvedKernel
+
+                fake_rk = ResolvedKernel(
+                    kernel_image=self.root / "k.bin",
+                    kernel_release="6.6.144",
+                    modules_dir=self.root / "mods",
+                    config_path=None,
+                    source="build",
+                )
+                with (
+                    mock.patch.object(ctl, "_find_cached_base_initramfs", return_value=self.root / "base.cpio.gz"),
+                    mock.patch.object(ctl, "resolve_bench_kernel", return_value=fake_rk) as mock_rk,
+                ):
+                    self.assertEqual(ctl.main(["-c", "qemu-x86_64-custom-kernel", "kernel", "build", "--force"]), 0)
+                    mock_rk.assert_called_once()
+                    self.assertTrue(mock_rk.call_args.kwargs["force"])
+
     def test_edge_cases_disk_boot_skips_tunnels_and_exit_code_propagation(self) -> None:
         """up --boot disk or ssh_pubkey=None skips tunnels; ssh/exec propagate remote exit code."""
         from bench.lib.images import BenchArtifacts

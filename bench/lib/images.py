@@ -50,6 +50,8 @@ class BenchArtifacts:
     disk_image: Path
     kernel_image: Path
     base_initramfs: Path
+    modules_dir: Path | None = None
+    kernel_release: str | None = None
 
 
 ARCH_SPECS: dict[str, ArchArtifactSpec] = {
@@ -192,10 +194,14 @@ def ensure_bench_artifacts(
     cfg: BenchConfig,
     *,
     force: bool = False,
+    force_kernel: bool = False,
     images_dir: Path = BENCH_IMAGES_DIR,
     cache_dir: Path = BENCH_IMAGES_CACHE_DIR,
+    kernels_dir: Path | None = None,
 ) -> BenchArtifacts:
-    """Download, verify, and unpack base disk, kernel, and base initramfs for a bench profile."""
+    """Download, verify, and unpack base disk, kernel (or custom kernel), and base initramfs."""
+    from bench.lib.kernel import BENCH_KERNELS_DIR, resolve_bench_kernel
+
     arch = cfg.router.arch
     fstype = cfg.router.disk_fstype
     spec = ARCH_SPECS[arch]
@@ -203,62 +209,64 @@ def ensure_bench_artifacts(
     version = resolve_openwrt_version(cfg.router.openwrt_version)
     out_dir = images_dir / f"{version}-{arch}"
     disk_image = out_dir / f"disk-{fstype}.img"
-    kernel_image = out_dir / "kernel.bin"
+    release_kernel_image = out_dir / "kernel.bin"
     base_initramfs = out_dir / "base-rootfs.cpio.gz"
 
+    use_release_kernel = cfg.kernel.source == "release"
     need_disk = force or not disk_image.is_file()
-    need_kernel = force or not kernel_image.is_file()
+    need_kernel = use_release_kernel and (force or not release_kernel_image.is_file())
     need_initramfs = force or not base_initramfs.is_file()
 
-    if not (need_disk or need_kernel or need_initramfs):
-        return BenchArtifacts(
-            version=version,
-            arch=arch,
-            disk_fstype=fstype,
-            disk_image=disk_image,
-            kernel_image=kernel_image,
-            base_initramfs=base_initramfs,
-        )
+    if need_disk or need_kernel or need_initramfs:
+        target_url = f"https://downloads.openwrt.org/releases/{version}/targets/{spec.openwrt_target}"
+        log(f"Fetching OpenWrt bench release metadata from {target_url}...")
+        sums_text = urllib.request.urlopen(f"{target_url}/sha256sums", timeout=30).read().decode("utf-8")
 
-    target_url = f"https://downloads.openwrt.org/releases/{version}/targets/{spec.openwrt_target}"
-    log(f"Fetching OpenWrt bench release metadata from {target_url}...")
-    sums_text = urllib.request.urlopen(f"{target_url}/sha256sums", timeout=30).read().decode("utf-8")
+        if need_disk:
+            disk_sha, disk_fname = parse_sha256sums(sums_text, spec.disk_regex_by_fstype[fstype])
+            disk_archive = cache_dir / disk_fname
+            fetch_and_verify(f"{target_url}/{disk_fname}", disk_archive, disk_sha, force=force)
+            log(f"Unpacking base disk image into {disk_image}...")
+            _gunzip_atomic(disk_archive, disk_image)
 
-    if need_disk:
-        disk_sha, disk_fname = parse_sha256sums(sums_text, spec.disk_regex_by_fstype[fstype])
-        disk_archive = cache_dir / disk_fname
-        fetch_and_verify(f"{target_url}/{disk_fname}", disk_archive, disk_sha, force=force)
-        log(f"Unpacking base disk image into {disk_image}...")
-        _gunzip_atomic(disk_archive, disk_image)
+        if need_kernel:
+            kernel_sha, kernel_fname = parse_sha256sums(sums_text, spec.kernel_regex)
+            kernel_archive = cache_dir / kernel_fname
+            fetch_and_verify(f"{target_url}/{kernel_fname}", kernel_archive, kernel_sha, force=force)
+            log(f"Installing kernel image into {release_kernel_image}...")
+            _copy_atomic(kernel_archive, release_kernel_image)
 
-    if need_kernel:
-        kernel_sha, kernel_fname = parse_sha256sums(sums_text, spec.kernel_regex)
-        kernel_archive = cache_dir / kernel_fname
-        fetch_and_verify(f"{target_url}/{kernel_fname}", kernel_archive, kernel_sha, force=force)
-        log(f"Installing kernel image into {kernel_image}...")
-        _copy_atomic(kernel_archive, kernel_image)
+        if need_initramfs:
+            if spec.rootfs_cpio_regex is not None:
+                cpio_sha, cpio_fname = parse_sha256sums(sums_text, spec.rootfs_cpio_regex)
+                cpio_archive = cache_dir / cpio_fname
+                fetch_and_verify(f"{target_url}/{cpio_fname}", cpio_archive, cpio_sha, force=force)
+                log(f"Installing base initramfs into {base_initramfs}...")
+                _copy_atomic(cpio_archive, base_initramfs)
+            elif spec.rootfs_tar_regex is not None:
+                tar_sha, tar_fname = parse_sha256sums(sums_text, spec.rootfs_tar_regex)
+                tar_archive = cache_dir / tar_fname
+                fetch_and_verify(f"{target_url}/{tar_fname}", tar_archive, tar_sha, force=force)
+                log(f"Converting rootfs tarball into {base_initramfs}...")
+                convert_rootfs_tar_to_cpio_gz(tar_archive, base_initramfs)
+            else:
+                raise RuntimeError(f"Architecture '{arch}' defines neither rootfs_cpio_regex nor rootfs_tar_regex.")
 
-    if need_initramfs:
-        if spec.rootfs_cpio_regex is not None:
-            cpio_sha, cpio_fname = parse_sha256sums(sums_text, spec.rootfs_cpio_regex)
-            cpio_archive = cache_dir / cpio_fname
-            fetch_and_verify(f"{target_url}/{cpio_fname}", cpio_archive, cpio_sha, force=force)
-            log(f"Installing base initramfs into {base_initramfs}...")
-            _copy_atomic(cpio_archive, base_initramfs)
-        elif spec.rootfs_tar_regex is not None:
-            tar_sha, tar_fname = parse_sha256sums(sums_text, spec.rootfs_tar_regex)
-            tar_archive = cache_dir / tar_fname
-            fetch_and_verify(f"{target_url}/{tar_fname}", tar_archive, tar_sha, force=force)
-            log(f"Converting rootfs tarball into {base_initramfs}...")
-            convert_rootfs_tar_to_cpio_gz(tar_archive, base_initramfs)
-        else:
-            raise RuntimeError(f"Architecture '{arch}' defines neither rootfs_cpio_regex nor rootfs_tar_regex.")
+    resolved = resolve_bench_kernel(
+        cfg,
+        base_initramfs=base_initramfs,
+        release_kernel_image=release_kernel_image,
+        force=force_kernel,
+        kernels_dir=kernels_dir or BENCH_KERNELS_DIR,
+    )
 
     return BenchArtifacts(
         version=version,
         arch=arch,
         disk_fstype=fstype,
         disk_image=disk_image,
-        kernel_image=kernel_image,
+        kernel_image=resolved.kernel_image,
         base_initramfs=base_initramfs,
+        modules_dir=resolved.modules_dir,
+        kernel_release=resolved.kernel_release,
     )

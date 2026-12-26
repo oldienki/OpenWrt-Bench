@@ -209,6 +209,57 @@ class TestBenchOverlay(unittest.TestCase):
         self.assertFalse(out_dir.exists())
         self.assertFalse((self.root / ".fail_dir.cpio.gz.tmp").exists())
 
+        # Missing modules_dir
+        cfg_ok = self._make_cfg(ssh_privkey=None, ssh_pubkey=None, extra_dirs=())
+        with self.assertRaises(FileNotFoundError):
+            build_overlay_cpio_gz(cfg_ok, self.root / "fail_mods.cpio.gz", modules_dir=self.root / "no_mods")
+
+    def test_kernel_modules_flat_symlinks_extra_kmods_and_autoload(self) -> None:
+        """Packs modules_dir omitting build/source, adds flat kmodloader symlinks, extra_kmods, and autoload."""
+        from bench.lib.config import BenchConfig, OverlayConfig, RouterConfig, TopologyConfig
+        from bench.lib.overlay import build_overlay_cpio_gz, read_concatenated_cpio_gz
+
+        mods_root = self.root / "staged_mods"
+        ver_dir = mods_root / "lib/modules/6.6.144"
+        ko_nested = ver_dir / "kernel/drivers/net/dummy.ko"
+        ko_nested.parent.mkdir(parents=True)
+        ko_nested.write_bytes(b"DUMMY_KO_BYTES")
+        (ver_dir / "modules.dep").write_text("kernel/drivers/net/dummy.ko:\n", encoding="utf-8")
+        os.symlink("/host/src/linux-6.6.144", ver_dir / "source")
+        os.symlink("/host/build", ver_dir / "build")
+
+        extra_ko = self.root / "my_out_of_tree.ko"
+        extra_ko.write_bytes(b"EXTRA_KO_BYTES")
+
+        cfg = BenchConfig(
+            name="mod-test",
+            source_path=self.root / "mod.toml",
+            router=RouterConfig("qemu-docker", "x86_64", "24.10.8", "tftp", "squashfs", 512, 2, "auto", True),
+            overlay=OverlayConfig(
+                ssh_pubkey=None,
+                ssh_privkey=None,
+                extra_dirs=(),
+                extra_kmods=(extra_ko,),
+                autoload_kmods=("dummy", "my_out_of_tree"),
+            ),
+            topology=TopologyConfig(True, "", (), ()),
+            tunnels=(),
+        )
+
+        out_cpio = self.root / "mods_overlay.cpio.gz"
+        build_overlay_cpio_gz(cfg, out_cpio, modules_dir=mods_root, kernel_release="6.6.144")
+
+        entries = dict((name, (mode, data)) for name, mode, data in read_concatenated_cpio_gz(out_cpio))
+        self.assertIn("lib/modules/6.6.144/kernel/drivers/net/dummy.ko", entries)
+        self.assertIn("lib/modules/6.6.144/dummy.ko", entries)
+        self.assertTrue(stat.S_ISLNK(entries["lib/modules/6.6.144/dummy.ko"][0]))
+        self.assertEqual(entries["lib/modules/6.6.144/dummy.ko"][1], b"kernel/drivers/net/dummy.ko")
+        self.assertIn("lib/modules/6.6.144/extra/my_out_of_tree.ko", entries)
+        self.assertEqual(entries["lib/modules/6.6.144/my_out_of_tree.ko"][1], b"extra/my_out_of_tree.ko")
+        self.assertNotIn("lib/modules/6.6.144/build", entries)
+        self.assertNotIn("lib/modules/6.6.144/source", entries)
+        self.assertEqual(entries["etc/modules.d/99-bench-kmods"][1], b"dummy\nmy_out_of_tree\n")
+
 
 if __name__ == "__main__":
     unittest.main()

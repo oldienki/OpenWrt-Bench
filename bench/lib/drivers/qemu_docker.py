@@ -199,7 +199,12 @@ class QemuDockerDriver(BoardDriver):
         initramfs_tftp = self.tftp_dir / "initramfs.cpio"
         if rebuild_overlay or not initramfs_tftp.is_file():
             overlay_gz = self.run_dir / "overlay.cpio.gz"
-            build_overlay_cpio_gz(self.cfg, overlay_gz)
+            build_overlay_cpio_gz(
+                self.cfg,
+                overlay_gz,
+                modules_dir=self.artifacts.modules_dir,
+                kernel_release=self.artifacts.kernel_release,
+            )
             assemble_initramfs(
                 self.artifacts.base_initramfs,
                 overlay_gz,
