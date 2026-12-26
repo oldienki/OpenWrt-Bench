@@ -5,8 +5,8 @@
 
 - **Author:** Antigravity Agent
 - **Created:** 2026-12-26
-- **Status:** created
-- **Implemented:** —
+- **Status:** implemented
+- **Implemented:** 2026-12-26
 
 ## 1. Summary
 
