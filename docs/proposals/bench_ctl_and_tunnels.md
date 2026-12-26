@@ -114,7 +114,7 @@ flowchart TD
 ### Integration Changes
 
 - **OpenSSH client (`ssh`)**: Uses `BatchMode=yes`, `StrictHostKeyChecking=no`, `UserKnownHostsFile=/dev/null`, `ServerAliveInterval=15`, `ServerAliveCountMax=3`, `ExitOnForwardFailure=yes`, `-i <ssh_privkey>`, and `-o ProxyCommand=<quoted argv>` when `driver.ssh_proxy_command()` is not `None`. When `PhysicalBoardDriver` returns `None`, `SshTunnelProvider` connects directly to `root@<router_mgmt_ip>` without code changes.
-- **`wan-gw` runtime controls**: `wan-gw/entrypoint.sh` and `WanController` identify `WAN_IFACE` via `WAN_MATCH_PREFIX` (already exported in container env) and `UPLINK_IFACE` via `ip route show default`, allowing `iptables` NAT toggling without restarting `dnsmasq`.
+- **`wan-gw` runtime controls**: `wan-gw/entrypoint.sh` persists the resolved `WAN_IFACE` and `UPLINK_IFACE` names to `/run/wan-gw.env` at startup and initializes dedicated `BENCH_INTERNET` (`filter/FORWARD`) and `BENCH_NAT` (`nat/POSTROUTING`) iptables chains. `WanController` sources `/run/wan-gw.env` so `wan internet on|off` (explicit `DROP` on `off`, `MASQUERADE` + `ACCEPT` on `on`), `wan link up|down`, and `wan netem` work reliably even after `ip addr flush` or `wan link down`.
 - **Host terminal (`termios`)**: `attach_interactive_console()` checks `sys.stdin.isatty()` and raises a clear error if stdin is not a TTY.
 
 ## 5. Trade-offs
@@ -170,8 +170,8 @@ Execute this proposal using [agentic/WORKFLOW.md](agentic/WORKFLOW.md) under the
 - **Approach:**
   1. In `bench/lib/uart_mux.py`, implement `attach_interactive_console(mux_socket_path, escape_byte=0x1D)`:
      - Connect to `mux_socket_path`, save `termios.tcgetattr(fd)`, switch stdin to raw mode (`tty.setraw(fd)`), run a `selectors` loop forwarding stdin bytes (detaching immediately on `escape_byte` `Ctrl-]`) to the socket and socket bytes to `stdout`, and restore `termios.tcsetattr(fd, termios.TCSADRAIN, old)` in `finally`.
-  2. In `bench/docker/wan-gw/entrypoint.sh`, create a dedicated `iptables` chain `BENCH_INTERNET` referenced from `FORWARD` so toggling internet on/off at runtime is idempotent and clean.
-  3. Implement `WanController(layout)` in `bench/lib/wan.py` invoking `docker exec <wan_gw_container> sh -ec ...` for `set_internet(enabled)`, `set_link(up)`, `set_netem(args)`, and `clear_netem()`.
+  2. In `bench/docker/wan-gw/entrypoint.sh`, write `WAN_IFACE` and `UPLINK_IFACE` to `/run/wan-gw.env` before flushing Docker IPs, and initialize dedicated `BENCH_INTERNET` (`filter/FORWARD`, explicit `DROP` when internet is off) and `BENCH_NAT` (`nat/POSTROUTING`) iptables chains so runtime toggling is idempotent.
+  3. Implement `WanController(layout)` in `bench/lib/wan.py` sourcing `/run/wan-gw.env` inside `docker exec <wan_gw_container> sh -ec ...` for `set_internet(enabled)`, `set_link(up)`, `set_netem(args)`, and `clear_netem()`.
 - **Tips and hints:**
   - In `WanController.set_netem(args)`, validate `args` is non-empty and reject shell metacharacters by passing arguments directly (`["docker", "exec", container, "sh", "-ec", 'iface=$(...); tc qdisc replace dev "$iface" root netem "$@"', "--", *args]`) — zero shell injection!
   - Rebuild `openwrt-bench/wan-gw` after updating `wan-gw/entrypoint.sh`.
@@ -201,14 +201,14 @@ Execute this proposal using [agentic/WORKFLOW.md](agentic/WORKFLOW.md) under the
   2. Drive `./bench/bench-ctl -c qemu-x86_64` through the full scenario:
      - `up` -> verify `status` reports running router, mux, and active tunnels.
      - `ssh uname -a` -> verify SSH auth with `.secure_env/ssh/id_ed25519`.
-     - Start a tiny TCP responder inside OpenWrt on port `9100` (e.g., via `nc`/`busybox` or `uhttpd`/Dropbear check) and connect from the host to `127.0.0.1:9100` through the active SSH tunnel!
+     - Start OpenWrt's built-in `/usr/sbin/uhttpd -p 127.0.0.1:9100 -h /tmp/bench-test` responder on the router and request `http://127.0.0.1:9100/ping` from the host through the active SSH tunnel!
      - Verify `lan1` obtains a `192.168.1.x` DHCP lease from OpenWrt and pings `lan2`.
      - Verify `lan1` reaches `wan1` (`10.20.0.x`) through OpenWrt NAT; verify unsolicited connection from `wan1` to `lan1` is blocked by the OpenWrt firewall (negative case).
-     - Verify `wan netem delay 50ms` increases ping RTT from `lan1` to `wan1`, then `wan netem clear` restores low RTT.
-     - Verify `wan internet off` blocks outbound reachability through `wan-gw` while keeping `lan1 -> wan1` working, then `wan internet on` restores it.
+     - Verify `wan netem delay 50ms` increases ping RTT from `lan1` to `10.20.0.1` (`wan-gw`, traversing OpenWrt NAT and `wan-gw`'s `WAN_IFACE`), then `wan netem clear` restores low RTT.
+     - Verify `wan internet off` blocks outbound forwarding through `wan-gw` while keeping `lan1 -> wan1` working, then `wan internet on` restores it.
      - `down` in `finally` -> assert zero leftover containers, networks, `uart_mux`, or SSH `ControlMaster` sockets.
 - **Tips and hints:**
-  - Verify what TCP listener utility OpenWrt 24.10.8 has out of the box (for example, `uhttpd` on port 80 or `dropbear` on port 22 or BusyBox `nc` — check `rootfs/24.10.8-x86-64/bin/busybox --list` or test port `9100` via a tiny `sh` / `dropbear` check) before assuming `nc -l` flags!
+  - OpenWrt 24.10 BusyBox `nc` omits `-l` server mode (`CONFIG_NC_SERVER=n`), whereas `/usr/sbin/uhttpd` is preinstalled on both `x86/64` and `armsr/armv8` and cleanly serves files over TCP port `9100`.
 - **References:** [docs/TESTING_NOTES.md](docs/TESTING_NOTES.md) (Tier 3), [tests/integration/test_qemu_uboot_boot.py](tests/integration/test_qemu_uboot_boot.py).
 
 ## 7. Implementation Guidance
@@ -275,3 +275,12 @@ Aligned with [docs/TESTING_NOTES.md](docs/TESTING_NOTES.md) (Tiers 1–3):
 ## 9. Open Questions
 
 None.
+
+## Validation Record
+
+- **Validated:** 2026-12-26 (per [VALIDATE.md](agentic/VALIDATE.md))
+- **Findings:** 1 critical, 2 warnings, 1 note — all 4 resolved in place:
+  - `critical` (#1): Persisted resolved `WAN_IFACE` and `UPLINK_IFACE` to `/run/wan-gw.env` in `wan-gw/entrypoint.sh` because `ip addr flush` removes `WAN_MATCH_PREFIX` at startup.
+  - `warning` (#2): Added dedicated `BENCH_INTERNET` (`filter/FORWARD`, explicit `DROP` on `off`) and `BENCH_NAT` (`nat/POSTROUTING`) iptables chains so `wan internet off` blocks forwarding despite Docker's default `ACCEPT` policy.
+  - `warning` (#3): Clarified that `wan netem` on `wan-gw` applies to `router <-> wan-gw <-> internet` traffic (not direct L2 `router <-> wan1`); E2E RTT verification measures `lan1 -> 10.20.0.1` (`wan-gw`).
+  - `note` (#4): Standardized the E2E tunnel listener on OpenWrt's built-in `/usr/sbin/uhttpd` since OpenWrt BusyBox `nc` lacks `-l` server mode.
