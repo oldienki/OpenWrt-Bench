@@ -267,10 +267,10 @@ _OPENWRT_MANAGED_VARS=(
 
 for _var in "${{_OPENWRT_MANAGED_VARS[@]}}"; do
   if [[ -n "${{!_var+x}}" ]]; then
-    eval "_OPENWRT_SAVED_${{_var}}=\\"${{!_var}}\\""
-    eval "_OPENWRT_HAD_${{_var}}=1"
+    printf -v "_OPENWRT_SAVED_${{_var}}" '%s' "${{!_var}}"
+    printf -v "_OPENWRT_HAD_${{_var}}" '%s' "1"
   else
-    eval "_OPENWRT_HAD_${{_var}}=0"
+    printf -v "_OPENWRT_HAD_${{_var}}" '%s' "0"
   fi
 done
 unset _var
