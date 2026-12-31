@@ -28,3 +28,7 @@ __pycache__/
 cmake-build-*/
 
 /skills
+
+# Local agent client config (skill links into the untracked agentic/ repo)
+/.claude/
+/.agents/
